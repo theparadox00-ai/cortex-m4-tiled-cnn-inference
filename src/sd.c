@@ -13,6 +13,7 @@ enum { ST_IDLE, ST_R_TOKEN, ST_R_DMA, ST_W_DMA, ST_W_BUSY, ST_END_BUSY, ST_ERR }
 static volatile uint8_t ff_byte = 0xFF;
 static volatile uint8_t sink_byte;
 static uint8_t hc;
+static uint8_t e_code, e_byte, e_state;
 static struct {
     uint8_t st;
     uint8_t *buf;
@@ -80,8 +81,13 @@ static int dma_done(void)
     return 1;
 }
 
-static int fail(void)
+static int failx(uint8_t code, uint8_t b)
 {
+    if (!e_code) {
+        e_code = code;
+        e_byte = b;
+        e_state = q.st;
+    }
     SPI1->CR2 &= ~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
     DMA2_Stream0->CR = 0;
     DMA2_Stream3->CR = 0;
@@ -89,6 +95,15 @@ static int fail(void)
     spi_x(0xFF);
     q.st = ST_ERR;
     return SD_ERR;
+}
+
+static int fail(void) { return failx(99, 0xFF); }
+
+void sd_err_info(uint8_t *code, uint8_t *b, uint8_t *state)
+{
+    *code = e_code;
+    *b = e_byte;
+    *state = e_state;
 }
 
 int sd_init(void)
@@ -150,9 +165,11 @@ static uint32_t addr(uint32_t sector) { return hc ? sector : sector * 512u; }
 
 int sd_start_read(uint32_t sector, uint8_t *buf, uint32_t nblocks)
 {
-    if (q.st != ST_IDLE || nblocks == 0) return SD_ERR;
+    if (q.st != ST_IDLE) return failx(1, q.st);
+    if (nblocks == 0) return failx(2, 0);
     CS_LOW();
-    if (sd_cmd(18, addr(sector), 0x01) != 0x00) return fail();
+    uint8_t r = sd_cmd(18, addr(sector), 0x01);
+    if (r != 0x00) return failx(3, r);
     q.buf = buf;
     q.left = nblocks;
     q.polls = 0;
@@ -162,9 +179,11 @@ int sd_start_read(uint32_t sector, uint8_t *buf, uint32_t nblocks)
 
 int sd_start_write(uint32_t sector, const uint8_t *buf, uint32_t nblocks)
 {
-    if (q.st != ST_IDLE || nblocks == 0) return SD_ERR;
+    if (q.st != ST_IDLE) return failx(1, q.st);
+    if (nblocks == 0) return failx(2, 0);
     CS_LOW();
-    if (sd_cmd(25, addr(sector), 0x01) != 0x00) return fail();
+    uint8_t r = sd_cmd(25, addr(sector), 0x01);
+    if (r != 0x00) return failx(4, r);
     spi_x(0xFF);
     q.buf = (uint8_t *)buf;
     q.left = nblocks;
@@ -191,17 +210,17 @@ int sd_service(void)
                     q.st = ST_R_DMA;
                     break;
                 }
-                if (b != 0xFF) return fail();
+                if (b != 0xFF) return failx(5, b);
             }
             if (q.st == ST_R_TOKEN) {
                 q.polls += POLL_PER_CALL;
-                if (q.polls > POLL_LIMIT) return fail();
+                if (q.polls > POLL_LIMIT) return failx(6, 0xFF);
                 return SD_BUSY;
             }
             break;
         case ST_R_DMA: {
             int d = dma_done();
-            if (d < 0) return fail();
+            if (d < 0) return failx(7, (uint8_t)DMA2->LISR);
             if (!d) return SD_BUSY;
             spi_x(0xFF);
             spi_x(0xFF);
@@ -217,13 +236,13 @@ int sd_service(void)
         }
         case ST_W_DMA: {
             int d = dma_done();
-            if (d < 0) return fail();
+            if (d < 0) return failx(7, (uint8_t)DMA2->LISR);
             if (!d) return SD_BUSY;
             spi_x(0xFF);
             spi_x(0xFF);
             uint8_t resp = 0xFF;
             for (int i = 0; i < 8 && resp == 0xFF; i++) resp = spi_x(0xFF);
-            if ((resp & 0x1F) != 0x05) return fail();
+            if ((resp & 0x1F) != 0x05) return failx(8, resp);
             q.polls = 0;
             q.st = ST_W_BUSY;
             break;
@@ -247,7 +266,7 @@ int sd_service(void)
             }
             if (q.st == ST_W_BUSY) {
                 q.polls += POLL_PER_CALL;
-                if (q.polls > POLL_LIMIT) return fail();
+                if (q.polls > POLL_LIMIT) return failx(9, 0x00);
                 return SD_BUSY;
             }
             break;
@@ -261,10 +280,10 @@ int sd_service(void)
                 }
             }
             q.polls += POLL_PER_CALL;
-            if (q.polls > POLL_LIMIT) return fail();
+            if (q.polls > POLL_LIMIT) return failx(10, 0x00);
             return SD_BUSY;
         default:
-            return fail();
+            return failx(11, q.st);
         }
     }
 }

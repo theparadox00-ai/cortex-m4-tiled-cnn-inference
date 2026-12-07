@@ -55,6 +55,8 @@ typedef struct {
     int8_t so;
     int8_t left_shift;
     const int8_t *lut;
+    const int16_t *w16;
+    uint8_t fast_rq;
 } nn_layer_t;
 
 typedef struct {

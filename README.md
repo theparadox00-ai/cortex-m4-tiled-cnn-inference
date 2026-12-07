@@ -66,3 +66,27 @@ following an offline tiling plan.
   SystemCoreClock line.
 - Result (-O3): 13,527.51 ms per inference, 62 SD loads / 13 SD stores as planned.
   This is the baseline for the next optimisation steps.
+
+### v1 - kernel rewrite
+- Mistake: v0 used plain scalar C kernels. Every MAC was one 8-bit multiply,
+  and every output went through the slow 64-bit TFLite requantization.
+- Learned: on Cortex-M4 the DSP instructions do two 16-bit MACs per cycle,
+  and most layers can requantize with a 32-bit rounding multiply.
+- Changes (src/kernels.c, inc/nn_dsp.h):
+  - Fast requantization with SMMULR when the layer's shift allows it
+    (flag `fast_rq`); the slow exact path is kept for the other layers.
+  - Pointwise conv: 2 pixels x 2 output channels at once with SMLAD.
+  - A separate path for small pointwise layers.
+  - Depthwise conv: two channels at a time.
+  - First conv: weights pre-widened to int16 (`w16`) so SMLAD can be used.
+  - ADD / MUL / SUB use lookup tables.
+  - `inc/nn_types.h` now has the `w16` and `fast_rq` fields that the
+    generated `src/model_plan.c` already writes.
+- Check: host build against TFLite BUILTIN_REF, 2 samples: the final output
+  matches on both, 54 of 55 tensors bit-exact. Layer 3, channel 7 is off by
+  up to 7: it is a dead channel whose bias is near 2^30, and the slow path's
+  accumulator overflows. Later layers and the output are not affected. This
+  is fixed in a later version.
+- ARM build (-O3): 0 warnings.
+- Result (-O3, on the board): 3,628.49 ms per inference, 3.73x faster than
+  v0.2 (13,527.51 ms). Output q = -13, p = 0.449.
