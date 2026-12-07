@@ -29,6 +29,8 @@ static uint8_t act, act_idx;
 static int err;
 static uint32_t stall;
 static sio_stats_t st;
+static uint32_t last_sector, last_n;
+static uint8_t last_dir;
 
 static void finish(void)
 {
@@ -55,6 +57,9 @@ static void issue_read(void)
     uint32_t n = rd.total - rd.issued;
     if (n > rd.chunk) n = rd.chunk;
     uint8_t i = rd.tail;
+    last_dir = 0;
+    last_sector = rd.sector + rd.issued / 512u;
+    last_n = (n + 511u) / 512u;
     if (sd_start_read(rd.sector + rd.issued / 512u, rd.buf + i * rd.chunk, (n + 511u) / 512u) != SD_OK) {
         err = 1;
         return;
@@ -73,6 +78,9 @@ static void issue_write(void)
 {
     uint8_t i = wr.tail;
     uint32_t nb = (wr.len[i] + 511u) / 512u;
+    last_dir = 1;
+    last_sector = wr.sector + wr.written / 512u;
+    last_n = nb;
     if (sd_start_write(wr.sector + wr.written / 512u, wr.buf + i * wr.chunk, nb) != SD_OK) {
         err = 1;
         return;
@@ -245,3 +253,10 @@ void sio_reset_stats(void)
 }
 
 void sio_get_stats(sio_stats_t *s) { *s = st; }
+
+void sio_err_info(uint8_t *dir, uint32_t *sector, uint32_t *n)
+{
+    *dir = last_dir;
+    *sector = last_sector;
+    *n = last_n;
+}

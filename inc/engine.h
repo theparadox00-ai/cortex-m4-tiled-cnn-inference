@@ -6,6 +6,7 @@
 
 #define NN_SD_BASE_SECTOR 2048u
 
+
 #define NN_OK 0
 #define NN_ERR_DEADLOCK (-1)
 #define NN_ERR_SD (-2)
@@ -15,7 +16,11 @@ uint32_t nn_group_cycles(int g);
 uint32_t nn_group_wait(int g);
 uint32_t nn_io_stall_cycles(void);
 int nn_fail_layer(void);
+int nn_fail_group(void);
 uint8_t *nn_scratch(void);
+#ifdef NN_PROFILE
+extern uint32_t nn_prof[NN_N_LAYERS];
+#endif
 
 uint32_t nn_now(void);
 void nn_row_hook(int tensor, int row, const int8_t *p, uint32_t n);

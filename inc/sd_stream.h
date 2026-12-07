@@ -23,5 +23,6 @@ typedef struct {
 } sio_stats_t;
 
 void sio_get_stats(sio_stats_t *s);
+void sio_err_info(uint8_t *dir, uint32_t *sector, uint32_t *n);
 
 #endif

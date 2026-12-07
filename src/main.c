@@ -7,12 +7,32 @@
 
 #define WAIT_BUTTON 0
 #define GROUP_TABLE_EVERY_SAMPLE 0
+#define CLASS_THRESHOLD 0.2031f
 
 uint32_t nn_now(void) { return DWT->CYCCNT; }
+
+__attribute__((constructor)) static void fpu_on(void)
+{
+    SCB->CPACR |= (0xFu << 20);
+    __DSB();
+    __ISB();
+}
+
+__attribute__((noinline)) static int32_t prob_permille(int8_t q)
+{
+    return (int32_t)(((float)q - (float)nn_out_zp) * nn_out_scale * 1000.0f + 0.5f);
+}
+
+__attribute__((noinline)) static int is_class1(int8_t q)
+{
+    return ((float)q - (float)nn_out_zp) * nn_out_scale >= CLASS_THRESHOLD;
+}
 
 static void clock_84mhz(void)
 {
     SCB->CPACR |= (0xFu << 20);
+    __DSB();
+    __ISB();
     RCC->CR |= RCC_CR_HSION;
     while (!(RCC->CR & RCC_CR_HSIRDY)) {}
     RCC->APB1ENR |= RCC_APB1ENR_PWREN;
@@ -69,6 +89,54 @@ static void pad_ms(uint32_t cycles, int w)
     uart_ms(cycles);
 }
 
+static void ms64(uint64_t cycles)
+{
+    uint64_t us = cycles / 84u;
+    uart_putu((uint32_t)(us / 1000u));
+    uart_putc('.');
+    uint32_t f = (uint32_t)((us % 1000u) / 10u);
+    if (f < 10) uart_putc('0');
+    uart_putu(f);
+}
+
+static void hex8(uint8_t v)
+{
+    const char *h = "0123456789ABCDEF";
+    uart_puts("0x");
+    uart_putc(h[v >> 4]);
+    uart_putc(h[v & 15]);
+}
+
+static void sd_report(void)
+{
+    static const char *const why[] = {
+        "none", "start while busy", "zero blocks", "CMD18 rejected", "CMD25 rejected",
+        "bad read token", "read token timeout", "DMA error", "write rejected by card",
+        "write busy timeout", "stop busy timeout", "bad state"};
+    uint8_t code, b, stt, dir;
+    uint32_t sec, nb;
+    sd_err_info(&code, &b, &stt);
+    sio_err_info(&dir, &sec, &nb);
+    uart_puts("SD error during inference\n");
+    uart_puts("  group     : ");
+    uart_putu((uint32_t)(nn_fail_group() + 1));
+    uart_puts("\n  reason    : ");
+    uart_putu(code);
+    uart_puts(" ");
+    uart_puts(code < 12 ? why[code] : "init/other");
+    uart_puts("\n  card byte : ");
+    hex8(b);
+    uart_puts("\n  state     : ");
+    uart_putu(stt);
+    uart_puts("\n  last cmd  : ");
+    uart_puts(dir ? "write" : "read");
+    uart_puts(" sector ");
+    uart_putu(sec);
+    uart_puts(" blocks ");
+    uart_putu(nb);
+    uart_puts("\n");
+}
+
 static void print_method(void)
 {
     uart_puts("\nHow latency is measured\n");
@@ -116,12 +184,13 @@ int main(void)
     uart_puts("\n");
 
     const uint32_t in_sector = NN_SD_BASE_SECTOR + NN_INPUT_PART_OFFSET / 512u;
-    uint32_t pass = 0, sum_ms = 0;
+    uint32_t pass = 0, refs = 0, sum_ms = 0;
     for (uint32_t i = 0; i < n; i++) {
         if (WAIT_BUTTON) wait_button();
         if (sd_read(NN_SD_BASE_SECTOR, hdr, 1) != SD_OK) halt("SD header FAIL");
         uint8_t label = hdr[32 + i];
         int8_t exp = (int8_t)hdr[256 + i];
+        int has_ref = hdr[20] == 0xA5;
 
         uint32_t c0 = DWT->CYCCNT;
         uint32_t src = NN_SD_BASE_SECTOR + first + i * spb;
@@ -132,24 +201,32 @@ int main(void)
         uint32_t copy_cyc = DWT->CYCCNT - c0;
 
         int8_t out = 0;
+        uint32_t t0 = DWT->CYCCNT;
         int r = nn_run(in_sector, &out, 1);
-        uint64_t cyc64 = 0;
-        for (int g = 0; g < NN_N_GROUPS; g++) cyc64 += nn_group_cycles(g);
-        uint32_t cyc = cyc64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)cyc64;
+        uint32_t cyc = DWT->CYCCNT - t0;
+        if (r == NN_ERR_SD) {
+            sd_report();
+            halt("");
+        }
         if (r != NN_OK) {
-            uart_puts(r == NN_ERR_SD ? "SD error during inference\n" : "deadlock at layer ");
-            if (r != NN_ERR_SD) uart_puti(nn_fail_layer());
+            uart_puts("deadlock at layer ");
+            uart_puti(nn_fail_layer());
             halt("");
         }
         uint32_t wait = nn_io_stall_cycles();
+        uint64_t total = 0;
+        for (int g = 0; g < NN_N_GROUPS; g++) total += nn_group_cycles(g);
+        (void)cyc;
         sio_stats_t st;
         sio_get_stats(&st);
-        int32_t pm = (int32_t)(((float)out - (float)nn_out_zp) * nn_out_scale * 1000.0f + 0.5f);
+        int32_t pm = prob_permille(out);
 
         uart_puts("---- sample ");
         uart_putu(i);
-        uart_puts("  label ");
-        uart_putu(label);
+        if (has_ref) {
+            uart_puts("  label ");
+            uart_putu(label);
+        }
         uart_puts(" ----\n");
         uart_puts("input copy B -> A+0 : ");
         uart_ms(copy_cyc);
@@ -160,13 +237,17 @@ int main(void)
         if (pm < 100) uart_putc('0');
         if (pm < 10) uart_putc('0');
         uart_putu((uint32_t)pm);
-        uart_puts("  tflite ");
-        uart_puti(exp);
-        uart_puts(out == exp ? "  PASS\n" : "  FAIL\n");
+        if (has_ref) {
+            uart_puts("  tflite ");
+            uart_puti(exp);
+            uart_puts(out == exp ? "  PASS\n" : "  FAIL\n");
+        } else {
+            uart_puts(is_class1(out) ? "  -> class 1 (pollinator)\n" : "  -> class 0 (no pollinator)\n");
+        }
         uart_puts("latency     : ");
-        uart_ms(cyc);
+        ms64(total);
         uart_puts(" ms = compute ");
-        uart_ms(cyc - wait);
+        ms64(total - wait);
         uart_puts(" ms + SD wait ");
         uart_ms(wait);
         uart_puts(" ms   (sum of group cycles / 84000)\n");
@@ -207,14 +288,42 @@ int main(void)
                 uart_puts("\n");
             }
         }
-        pass += out == exp;
-        sum_ms += (uint32_t)(cyc64 / 84000u);
+#ifdef NN_PROFILE
+        if (i == 0) {
+            static const char *const opn[] = {"CONCAT", "MUL", "SUB", "ADD", "CONV", "DW", "AVGPOOL", "RESHAPE", "FC", "LOGISTIC"};
+            uart_puts("layer  op        out (HxWxC)      ms\n");
+            for (int l = 0; l < NN_N_LAYERS; l++) {
+                const nn_tensor_t *T = &nn_tensors[nn_layers[l].out];
+                uart_puts("  #");
+                if (l < 10) uart_putc('0');
+                uart_putu((uint32_t)l);
+                uart_puts("  ");
+                const char *nm = opn[nn_layers[l].op];
+                uart_puts(nm);
+                for (int k = (int)strlen(nm); k < 9; k++) uart_putc(' ');
+                pad(T->h, 4);
+                uart_putc('x');
+                pad(T->w, 3);
+                uart_putc('x');
+                pad(T->c, 3);
+                pad_ms(nn_prof[l], 12);
+                uart_puts("\n");
+            }
+        }
+#endif
+        pass += has_ref && out == exp;
+        refs += has_ref;
+        sum_ms += (uint32_t)(total / 84000u);
     }
-    uart_puts("\n==== done: match ");
-    uart_putu(pass);
-    uart_puts("/");
-    uart_putu(n);
-    uart_puts("  average latency ");
+    uart_puts("\n==== done: ");
+    if (refs) {
+        uart_puts("match ");
+        uart_putu(pass);
+        uart_puts("/");
+        uart_putu(refs);
+        uart_puts("  ");
+    }
+    uart_puts("average latency ");
     uart_putu(n ? sum_ms / n : 0);
     uart_puts(" ms ====\n");
     for (;;) {}

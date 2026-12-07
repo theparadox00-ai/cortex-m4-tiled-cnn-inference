@@ -16,7 +16,64 @@ static rt_t rt[NN_N_TENSORS];
 static uint16_t nxt[NN_N_LAYERS];
 static uint32_t gcyc[NN_N_GROUPS];
 static uint32_t gwait[NN_N_GROUPS];
+#ifdef NN_PROFILE
+uint32_t nn_prof[NN_N_LAYERS];
+#endif
 static int fail_layer;
+#define NN_LUT_BYTES 2048
+#ifndef NN_USE_LUT
+#define NN_USE_LUT 1
+#endif
+static int8_t cst_lut[NN_LUT_BYTES];
+static int16_t lut_off[NN_N_LAYERS];
+static uint8_t lut_ready;
+#define NN_W16_POOL 1024
+static int16_t w16_pool[NN_W16_POOL] __attribute__((aligned(4)));
+uint8_t nn_fast_tab[NN_N_LAYERS];
+const int16_t *nn_w16_tab[NN_N_LAYERS];
+
+static void fast_init(void)
+{
+    int used = 0;
+    for (int l = 0; l < NN_N_LAYERS; l++) {
+        const nn_layer_t *L = &nn_layers[l];
+        nn_fast_tab[l] = 0;
+        nn_w16_tab[l] = 0;
+        if (L->op != OP_CONV && L->op != OP_DW) continue;
+        const nn_tensor_t *ti = &nn_tensors[L->in[0]], *to = &nn_tensors[L->out];
+        const int oc = to->c;
+        const int K = L->op == OP_CONV ? L->k_h * L->k_w * ti->c : L->k_h * L->k_w;
+        int ok = 1;
+        for (int c = 0; c < oc && ok; c++) {
+            if (L->shift[c] > -1 || L->shift[c] < -22) ok = 0;
+            int64_t sum = 0;
+            for (int k = 0; k < K; k++) {
+                int w = L->op == OP_CONV ? L->w[c * K + k] : L->w[k * oc + c];
+                sum += w < 0 ? -w : w;
+            }
+            int64_t bb = L->b[c] < 0 ? -(int64_t)L->b[c] : L->b[c];
+            if (sum * 255 + bb >= (1ll << 30)) ok = 0;
+        }
+        nn_fast_tab[l] = (uint8_t)ok;
+        if (L->op == OP_CONV && (L->k_h > 1 || L->k_w > 1) && L->k_w * ti->c <= 32) {
+            if (L->w16) {
+                nn_w16_tab[l] = L->w16;
+                continue;
+            }
+            const int K1 = L->k_w * ti->c, KP = ((K1 + 1) >> 1) * 2;
+            const int need = oc * L->k_h * KP;
+            if (used + need > NN_W16_POOL) continue;
+            int16_t *d = w16_pool + used;
+            for (int c = 0; c < oc; c++)
+                for (int ky = 0; ky < L->k_h; ky++)
+                    for (int k = 0; k < KP; k++)
+                        d[(c * L->k_h + ky) * KP + k] = k < K1 ? (int16_t)(2 * L->w[(c * L->k_h + ky) * K1 + k]) : 0;
+            nn_w16_tab[l] = d;
+            used += need;
+        }
+    }
+}
+static int fail_group;
 
 __attribute__((weak)) uint32_t nn_now(void) { return 0; }
 __attribute__((weak)) void nn_row_hook(int tensor, int row, const int8_t *p, uint32_t n)
@@ -99,8 +156,10 @@ static void run_row(int l, int r)
 
     switch (L->op) {
     case OP_CONV:
-        if (L->k_h == 1 && L->k_w == 1 && L->s_w == 1 && (ti->c & 3) == 0 && (to->c & 3) == 0)
+        if (L->k_h == 1 && L->k_w == 1 && L->s_w == 1 && L->s_h == 1 && L->pad_l == 0 && k_pw_ok(ti, to))
             k_pw_row(L, ti, to, rows[0], out);
+        else if (k_cc_ok(L, ti, to))
+            k_cc_row(L, ti, to, rows, out);
         else
             k_conv_row(L, ti, to, rows, out);
         break;
@@ -113,7 +172,9 @@ static void run_row(int l, int r)
     case OP_ADD:
     case OP_SUB:
     case OP_MUL:
-        if (L->cst)
+        if (L->cst && lut_off[l] >= 0)
+            k_lut_row(cst_lut + lut_off[l], to->c, to->w, rowp(L->in[0], r), out);
+        else if (L->cst)
             k_cst_row(L, ti, to, rowp(L->in[0], r), out);
         else
             k_add_row(L, ti, &nn_tensors[L->in[1]], to, rowp(L->in[0], r), rowp(L->in[1], r), out);
@@ -135,6 +196,9 @@ static void run_row(int l, int r)
 
 static void run_whole(int l)
 {
+#ifdef NN_PROFILE
+    uint32_t pw0_ = nn_now();
+#endif
     const nn_layer_t *L = &nn_layers[l];
     const nn_tensor_t *ti = &nn_tensors[L->in[0]];
     const nn_tensor_t *to = &nn_tensors[L->out];
@@ -155,6 +219,9 @@ static void run_whole(int l)
         break;
     }
     for (int r = 0; r < to->h; r++) nn_row_hook(L->out, r, rowp(L->out, r), to->row_bytes);
+#ifdef NN_PROFILE
+    nn_prof[l] += nn_now() - pw0_;
+#endif
 }
 
 static uint32_t sd_sector_of(int t, uint32_t input_sector)
@@ -234,7 +301,13 @@ static int run_group(int gi)
             const nn_tensor_t *to = &nn_tensors[L->out];
             while (nxt[l] < to->h && can_run(l, g)) {
                 int r = nxt[l];
+#ifdef NN_PROFILE
+                uint32_t p0_ = nn_now();
                 run_row(l, r);
+                nn_prof[l] += nn_now() - p0_;
+#else
+                run_row(l, r);
+#endif
                 int8_t *o = rowp(L->out, r);
                 nn_row_hook(L->out, r, o, to->row_bytes);
                 if (rt[L->out].mem == MEM_SD_OUT && sio_write((const uint8_t *)o, to->row_bytes) < 0) return NN_ERR_SD;
@@ -268,9 +341,35 @@ static int run_group(int gi)
     return NN_OK;
 }
 
+static void lut_init(void)
+{
+    int used = 0;
+    for (int l = 0; l < NN_N_LAYERS; l++) {
+        const nn_layer_t *L = &nn_layers[l];
+        lut_off[l] = -1;
+        if (!L->cst || !(L->op == OP_MUL || L->op == OP_SUB || L->op == OP_ADD)) continue;
+        const nn_tensor_t *ti = &nn_tensors[L->in[0]], *to = &nn_tensors[L->out];
+        int need = to->c * 256;
+        if (used + need > NN_LUT_BYTES || NN_USE_LUT == 0) continue;
+        for (int c = 0; c < to->c; c++)
+            for (int v = -128; v < 128; v++) cst_lut[used + c * 256 + (uint8_t)v] = k_cst_val(L, ti, to, (int8_t)v, c);
+        lut_off[l] = (int16_t)used;
+        used += need;
+    }
+    lut_ready = 1;
+}
+
 int nn_run(uint32_t input_sector, int8_t *out, uint32_t out_len)
 {
+    if (!lut_ready) {
+        fast_init();
+        lut_init();
+    }
     fail_layer = -1;
+    fail_group = -1;
+#ifdef NN_PROFILE
+    for (int l = 0; l < NN_N_LAYERS; l++) nn_prof[l] = 0;
+#endif
     sio_reset_stats();
     for (int gi = 0; gi < NN_N_GROUPS; gi++) {
         uint32_t t0 = nn_now();
@@ -279,7 +378,10 @@ int nn_run(uint32_t input_sector, int8_t *out, uint32_t out_len)
         int r = run_group(gi);
         gcyc[gi] = nn_now() - t0;
         gwait[gi] = sio_stall_cycles() - w0;
-        if (r != NN_OK) return r;
+        if (r != NN_OK) {
+            fail_group = gi;
+            return r;
+        }
     }
     const nn_tensor_t *T = &nn_tensors[NN_OUTPUT_TENSOR];
     uint32_t n = T->h * T->row_bytes;
@@ -293,3 +395,4 @@ uint32_t nn_group_wait(int g) { return gwait[g]; }
 uint32_t nn_io_stall_cycles(void) { return sio_stall_cycles(); }
 int nn_fail_layer(void) { return fail_layer; }
 uint8_t *nn_scratch(void) { return arena; }
+int nn_fail_group(void) { return fail_group; }
