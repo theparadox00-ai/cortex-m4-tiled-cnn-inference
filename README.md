@@ -120,3 +120,35 @@ following an offline tiling plan.
   different input image (q = -42, p = 0.336), so the total is not directly
   comparable with v1's 3,628.49 ms. The same group is faster: group 1
   1,673.66 -> 1,660.92 ms.
+
+### v3 - small pointwise 2 pixels per pass, any-shift fast path
+- Mistake 1: the small pointwise kernel (8 to 32 inputs) computed one pixel per
+  pass, so the weights of a channel were read from registers once for every
+  single output.
+- Mistake 2: the fast requantization only worked for shifts from -1 to -22.
+  Any conv layer outside that range fell back to the slow exact path, even
+  when its accumulator was small enough for a faster exact one.
+- Learned: give every weight more than one use per load, and check whether a
+  slow layer is slow because of its shift or because of its values.
+- Changes (src/kernels.c):
+  - Small pointwise: 2 pixels per pass. Each weight word now feeds two
+    SMLADs (one per pixel); the odd last pixel uses the old loop.
+  - New exact requantization `rq_gen` for any shift from +7 to -31, used by
+    the row-buffer conv when the layer qualifies (mode 2).
+  - `k_selftest_rq` now also checks `rq_gen` against the TFLite formula.
+- Changes (src/engine.c, src/main.c):
+  - At boot each conv layer gets mode 1 (fast), mode 2 (any shift) or 0 (slow).
+  - The kernel table prints "yes (any shift)", and for every layer that is not
+    mode 1 it prints the shift range and the accumulator bound, so the reason
+    for a slow layer is visible.
+- Finding: on the real model #03 still prints NO. Its shift range is fine for
+  mode 2, but some channels have a bias near 2^30, so no fast path is exact
+  there. That is the next thing to fix.
+- Check: host build on the real model and ssss.bin: all 55 tensors identical
+  to v2, output -108 = TFLite BUILTIN_REF. Cortex-M4 build under QEMU: same.
+  `rq_gen` equals the TFLite formula on 2,000,000 random cases. With the huge
+  #03 biases made small in a test copy of the model, #03 runs in mode 2 and
+  every tensor equals the exact path.
+- ARM build (-O3): 0 warnings. Flash text 215,493 -> 232,345 B, RAM unchanged.
+- Result (-O3, on the board): 3,646 ms per inference, same input image as the
+  v2 run (3,651.77 ms).
