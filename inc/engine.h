@@ -18,6 +18,8 @@ uint32_t nn_io_stall_cycles(void);
 int nn_fail_layer(void);
 int nn_fail_group(void);
 uint8_t *nn_scratch(void);
+const char *nn_kernel_name(int l);
+uint8_t nn_layer_fast(int l);
 #ifdef NN_PROFILE
 extern uint32_t nn_prof[NN_N_LAYERS];
 #endif

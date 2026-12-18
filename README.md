@@ -90,3 +90,33 @@ following an offline tiling plan.
 - ARM build (-O3): 0 warnings.
 - Result (-O3, on the board): 3,628.49 ms per inference, 3.73x faster than
   v0.2 (13,527.51 ms). Output q = -13, p = 0.449.
+
+### v2 - word-wide lookup tables, ADD and CONCAT, kernel table at boot
+- Mistake: the lookup-table layers (MUL/SUB/ADD with a constant), the ADD
+  between two tensors and the 3-way CONCAT of the input moved one byte at a
+  time: one 8-bit load and one 8-bit store per value.
+- Learned: on Cortex-M4 one 32-bit load/store moves 4 bytes in the same time
+  as one byte, so reading and writing whole words cuts the memory traffic of
+  these byte-wise layers.
+- Changes (src/kernels.c):
+  - Lookup tables (1 and 3 channels): read 4 (or 12) input bytes as words,
+    look each byte up, write the results back as words.
+  - ADD/SUB between two tensors: read 4 bytes of each input per step, build
+    the 4 output bytes in one word, one 32-bit store; one loop for ADD and SUB.
+  - CONCAT of the same 1-channel row three times: 4 input pixels become
+    3 output words.
+- Changes (src/engine.c, src/main.c):
+  - At boot the firmware prints which kernel each layer uses and whether the
+    fast requantization is on (`nn_kernel_name`, `nn_layer_fast`), so a layer
+    that falls back to a slow path is visible before the run.
+  - With NN_PROFILE, the per-layer table also prints MACs and cycles per MAC.
+- Check: host build on the real model and input (ssss.bin): all 55 tensors
+  identical to v1, output -108 = TFLite BUILTIN_REF. Same result for the
+  Cortex-M4 build (real DSP instructions) run under QEMU. 80,000 random rows
+  (odd lengths, ADD and SUB, 1 and 3 channel tables, CONCAT) give the same
+  bytes as v1.
+- ARM build (-O3): 0 warnings. Flash text 212,249 -> 215,493 B, RAM unchanged.
+- Result (-O3, on the board): 3,651.77 ms per inference. This run used a
+  different input image (q = -42, p = 0.336), so the total is not directly
+  comparable with v1's 3,628.49 ms. The same group is faster: group 1
+  1,673.66 -> 1,660.92 ms.
