@@ -137,6 +137,40 @@ static void sd_report(void)
     uart_puts("\n");
 }
 
+#ifdef NN_PROFILE
+static uint32_t layer_macs(int l)
+{
+    const nn_layer_t *L = &nn_layers[l];
+    const nn_tensor_t *ti = &nn_tensors[L->in[0]], *to = &nn_tensors[L->out];
+    uint32_t outs = (uint32_t)to->h * to->w * to->c;
+    if (L->op == OP_CONV) return outs * L->k_h * L->k_w * ti->c;
+    if (L->op == OP_DW) return outs * L->k_h * L->k_w;
+    if (L->op == OP_FC) return (uint32_t)ti->h * ti->row_bytes * to->c;
+    return 0;
+}
+#endif
+
+static void print_kernels(void)
+{
+    uart_puts("layer  op        kernel                 fast-rq\n");
+    static const char *const opn[] = {"CONCAT", "MUL", "SUB", "ADD", "CONV", "DW", "AVGPOOL", "RESHAPE", "FC", "LOGISTIC"};
+    for (int l = 0; l < NN_N_LAYERS; l++) {
+        uart_puts("  #");
+        if (l < 10) uart_putc('0');
+        uart_putu((uint32_t)l);
+        uart_puts("  ");
+        const char *nm = opn[nn_layers[l].op];
+        uart_puts(nm);
+        for (int k = (int)strlen(nm); k < 10; k++) uart_putc(' ');
+        const char *kn = nn_kernel_name(l);
+        uart_puts(kn);
+        for (int k = (int)strlen(kn); k < 23; k++) uart_putc(' ');
+        if (nn_layers[l].op == OP_CONV || nn_layers[l].op == OP_DW) uart_puts(nn_layer_fast(l) ? "yes" : "NO");
+        uart_puts("\n");
+    }
+    uart_puts("\n");
+}
+
 static void print_method(void)
 {
     uart_puts("\nHow latency is measured\n");
@@ -172,6 +206,7 @@ int main(void)
     uart_putu(NN_PLAN_STORES);
     uart_puts(" stores\n");
     print_method();
+    print_kernels();
 
     if (sd_init() != SD_OK) halt("SD init FAIL");
     uint8_t *hdr = nn_scratch();
@@ -291,7 +326,7 @@ int main(void)
 #ifdef NN_PROFILE
         if (i == 0) {
             static const char *const opn[] = {"CONCAT", "MUL", "SUB", "ADD", "CONV", "DW", "AVGPOOL", "RESHAPE", "FC", "LOGISTIC"};
-            uart_puts("layer  op        out (HxWxC)      ms\n");
+            uart_puts("layer  op        out (HxWxC)      ms        MACs   cyc/MAC x100\n");
             for (int l = 0; l < NN_N_LAYERS; l++) {
                 const nn_tensor_t *T = &nn_tensors[nn_layers[l].out];
                 uart_puts("  #");
@@ -307,6 +342,9 @@ int main(void)
                 uart_putc('x');
                 pad(T->c, 3);
                 pad_ms(nn_prof[l], 12);
+                uint32_t mm = layer_macs(l);
+                pad(mm, 12);
+                if (mm) pad((uint32_t)((uint64_t)nn_prof[l] * 100u / mm), 10);
                 uart_puts("\n");
             }
         }

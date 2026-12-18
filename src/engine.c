@@ -396,3 +396,37 @@ uint32_t nn_io_stall_cycles(void) { return sio_stall_cycles(); }
 int nn_fail_layer(void) { return fail_layer; }
 uint8_t *nn_scratch(void) { return arena; }
 int nn_fail_group(void) { return fail_group; }
+
+const char *nn_kernel_name(int l)
+{
+    if (!lut_ready) {
+        fast_init();
+        lut_init();
+    }
+    const nn_layer_t *L = &nn_layers[l];
+    const nn_tensor_t *ti = &nn_tensors[L->in[0]], *to = &nn_tensors[L->out];
+    switch (L->op) {
+    case OP_CONV:
+        if (L->k_h == 1 && L->k_w == 1 && L->s_w == 1 && L->s_h == 1 && L->pad_l == 0 && k_pw_ok(ti, to))
+            return k_pws_ok(ti, to) ? "pw small" : "pw 2x2";
+        if (k_cc_ok(L, ti, to)) return "conv row-buffer";
+        return "conv SCALAR";
+    case OP_DW:
+        if (k_dwp_ok(L, ti, to)) return L->s_w == 1 ? "dw pair s1" : "dw pair s2";
+        if (to->c & 3) return "dw SCALAR";
+        return "dw 4ch";
+    case OP_MUL:
+    case OP_SUB:
+    case OP_ADD:
+        if (L->cst) return lut_off[l] >= 0 ? "lookup table" : "elementwise SCALAR";
+        return "add table";
+    case OP_CONCAT: return "concat";
+    case OP_AVGPOOL: return "avgpool";
+    case OP_RESHAPE: return "reshape";
+    case OP_FC: return "fc";
+    case OP_LOGISTIC: return "logistic table";
+    }
+    return "?";
+}
+
+uint8_t nn_layer_fast(int l) { return nn_fast_tab[l]; }

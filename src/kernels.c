@@ -270,10 +270,15 @@ static void pws_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
 #undef PWS_CASE
 }
 
+int k_pws_ok(const nn_tensor_t *ti, const nn_tensor_t *to)
+{
+    return (ti->c <= 16 || ti->c == PWS_MID_A || ti->c == PWS_MID_B) && (uint32_t)to->w * ti->c <= SCR_HW;
+}
+
 void k_pw_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out)
 {
     const int full = L->act_min == -128 && L->act_max == 127;
-    if ((ti->c <= 16 || ti->c == PWS_MID_A || ti->c == PWS_MID_B) && (uint32_t)to->w * ti->c <= SCR_HW) {
+    if (k_pws_ok(ti, to)) {
         pws_row(L, ti, to, in, out);
         return;
     }
@@ -461,7 +466,7 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
     }
 }
 
-static int dwp_ok(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to)
+int k_dwp_ok(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to)
 {
     if (L->k_h != 3 || L->k_w != 3 || L->s_w != L->s_h || (to->c & 3)) return 0;
     if (L->s_w == 1) {
@@ -479,7 +484,7 @@ static int dwp_ok(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t 
 void k_dw_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out)
 {
     const int full = L->act_min == -128 && L->act_max == 127;
-    if (dwp_ok(L, ti, to)) {
+    if (k_dwp_ok(L, ti, to)) {
         const int S = L->s_w;
         if (S == 1) {
             if (L_FAST(L) && full) dwp_body(L, ti, to, rows, out, 1, 1, 1);
@@ -687,16 +692,20 @@ void k_add_row(const nn_layer_t *L, const nn_tensor_t *t1, const nn_tensor_t *t2
             l1[(uint8_t)v] = rdpot(srdhm_b((v - z1) * (1 << ls), m1), e1);
             l2[(uint8_t)v] = rdpot(srdhm_b((v - z2) * (1 << ls), m2), e2);
         }
-        if (sub) {
-            for (uint32_t i = 0; i < n; i++) {
-                int32_t r = l1[(uint8_t)a[i]] - l2[(uint8_t)b[i]];
-                out[i] = clampq(rdpot(srdhm_b(r, mo), eo) + ozp, lo, hi);
+        const int sg = sub ? -1 : 1;
+        uint32_t i = 0;
+        for (; i + 3 < n; i += 4) {
+            uint32_t va = d_rd32(a + i), vb = d_rd32(b + i);
+            uint32_t o = 0;
+            for (int k = 0; k < 4; k++) {
+                int32_t r = l1[(va >> (8 * k)) & 0xFF] + sg * l2[(vb >> (8 * k)) & 0xFF];
+                o |= (uint32_t)(uint8_t)clampq(rdpot(srdhm_b(r, mo), eo) + ozp, lo, hi) << (8 * k);
             }
-        } else {
-            for (uint32_t i = 0; i < n; i++) {
-                int32_t r = l1[(uint8_t)a[i]] + l2[(uint8_t)b[i]];
-                out[i] = clampq(rdpot(srdhm_b(r, mo), eo) + ozp, lo, hi);
-            }
+            memcpy(out + i, &o, 4);
+        }
+        for (; i < n; i++) {
+            int32_t r = l1[(uint8_t)a[i]] + sg * l2[(uint8_t)b[i]];
+            out[i] = clampq(rdpot(srdhm_b(r, mo), eo) + ozp, lo, hi);
         }
         return;
     }
@@ -748,16 +757,33 @@ void k_cst_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to
 void k_lut_row(const int8_t *lut, int C, int w, const int8_t *in, int8_t *out)
 {
     const int n = C * w;
+    const uint8_t *u = (const uint8_t *)lut;
     if (C == 1) {
-        for (int i = 0; i < n; i++) out[i] = lut[(uint8_t)in[i]];
+        int i = 0;
+        for (; i + 3 < n; i += 4) {
+            uint32_t v = d_rd32(in + i);
+            uint32_t o = (uint32_t)u[v & 0xFF] | ((uint32_t)u[(v >> 8) & 0xFF] << 8) | ((uint32_t)u[(v >> 16) & 0xFF] << 16) | ((uint32_t)u[v >> 24] << 24);
+            memcpy(out + i, &o, 4);
+        }
+        for (; i < n; i++) out[i] = lut[(uint8_t)in[i]];
         return;
     }
     if (C == 3) {
-        const int8_t *l0 = lut, *l1 = lut + 256, *l2 = lut + 512;
-        for (int i = 0; i < n; i += 3) {
-            out[i] = l0[(uint8_t)in[i]];
-            out[i + 1] = l1[(uint8_t)in[i + 1]];
-            out[i + 2] = l2[(uint8_t)in[i + 2]];
+        const uint8_t *l0 = u, *l1 = u + 256, *l2 = u + 512;
+        int i = 0;
+        for (; i + 11 < n; i += 12) {
+            uint32_t v0 = d_rd32(in + i), v1 = d_rd32(in + i + 4), v2 = d_rd32(in + i + 8);
+            uint32_t o0 = (uint32_t)l0[v0 & 0xFF] | ((uint32_t)l1[(v0 >> 8) & 0xFF] << 8) | ((uint32_t)l2[(v0 >> 16) & 0xFF] << 16) | ((uint32_t)l0[v0 >> 24] << 24);
+            uint32_t o1 = (uint32_t)l1[v1 & 0xFF] | ((uint32_t)l2[(v1 >> 8) & 0xFF] << 8) | ((uint32_t)l0[(v1 >> 16) & 0xFF] << 16) | ((uint32_t)l1[v1 >> 24] << 24);
+            uint32_t o2 = (uint32_t)l2[v2 & 0xFF] | ((uint32_t)l0[(v2 >> 8) & 0xFF] << 8) | ((uint32_t)l1[(v2 >> 16) & 0xFF] << 16) | ((uint32_t)l2[v2 >> 24] << 24);
+            memcpy(out + i, &o0, 4);
+            memcpy(out + i + 4, &o1, 4);
+            memcpy(out + i + 8, &o2, 4);
+        }
+        for (; i < n; i += 3) {
+            out[i] = (int8_t)l0[(uint8_t)in[i]];
+            out[i + 1] = (int8_t)l1[(uint8_t)in[i + 1]];
+            out[i + 2] = (int8_t)l2[(uint8_t)in[i + 2]];
         }
         return;
     }
@@ -770,7 +796,20 @@ void k_concat_row(const nn_layer_t *L, const nn_tensor_t *const *ti, const int8_
     const int w = to->w;
     if (L->n_in == 3 && ti[0]->c == 1 && ti[1]->c == 1 && ti[2]->c == 1) {
         const int8_t *a = in[0], *b = in[1], *c = in[2];
-        for (int x = 0; x < w; x++) {
+        int x = 0;
+        if (a == b && b == c) {
+            for (; x + 3 < w; x += 4) {
+                uint32_t v = d_rd32(a + x);
+                uint32_t p0 = v & 0xFF, p1 = (v >> 8) & 0xFF, p2 = (v >> 16) & 0xFF, p3 = v >> 24;
+                uint32_t o0 = p0 | (p0 << 8) | (p0 << 16) | (p1 << 24);
+                uint32_t o1 = p1 | (p1 << 8) | (p2 << 16) | (p2 << 24);
+                uint32_t o2 = p2 | (p3 << 8) | (p3 << 16) | (p3 << 24);
+                memcpy(out + 3 * x, &o0, 4);
+                memcpy(out + 3 * x + 4, &o1, 4);
+                memcpy(out + 3 * x + 8, &o2, 4);
+            }
+        }
+        for (; x < w; x++) {
             out[3 * x] = a[x];
             out[3 * x + 1] = b[x];
             out[3 * x + 2] = c[x];
