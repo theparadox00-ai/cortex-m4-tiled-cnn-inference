@@ -4,7 +4,8 @@
 
 extern uint8_t nn_fast_tab[];
 extern const int16_t *nn_w16_tab[];
-#define L_FAST(L) (nn_fast_tab[(L) - nn_layers])
+#define L_FAST(L) (nn_fast_tab[(L) - nn_layers] == 1)
+#define L_FAST2(L) (nn_fast_tab[(L) - nn_layers] == 2)
 #define L_W16(L) (nn_w16_tab[(L) - nn_layers])
 
 #define PW_MAX_CIN 256
@@ -70,10 +71,21 @@ NN_AI int8_t req2(int32_t acc, int32_t m, int sh, int32_t ozp, int lo, int hi, c
     return full ? (int8_t)d_ssat8(v) : clampq(v, lo, hi);
 }
 
+NN_AI int32_t rq_gen(int32_t acc2, int32_t m, int sh)
+{
+    const int ls = sh > 0 ? sh : 0, rs = sh < 0 ? -sh : 0;
+    const int32_t h = (int32_t)((1u << rs) >> 1);
+    const uint32_t e = rs != 0;
+    int32_t x = d_smmulr((int32_t)((uint32_t)acc2 << ls), m);
+    return (x + h - (int32_t)(((uint32_t)x >> 31) & e)) >> rs;
+}
+
 NN_AI int8_t req2d(int32_t acc2, int32_t m, int sh, int32_t ozp, int lo, int hi, const int fast, const int full)
 {
     int32_t v;
-    if (fast) {
+    if (fast == 2) {
+        v = rq_gen(acc2, m, sh) + ozp;
+    } else if (fast) {
         const int rs = -sh;
         const int32_t k = (int32_t)((1u << rs) >> 1) + (int32_t)((uint32_t)ozp << rs);
         int32_t x = d_smmulr(acc2, m);
@@ -235,7 +247,24 @@ NN_AI void pws_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
         const int sh = L->shift[co];
         const uint32_t *xp = xs;
         int8_t *po = out + co;
-        for (int x = 0; x < w; x++) {
+        int x = 0;
+#ifndef PWS_NO_PAIR
+        for (; x + 1 < w; x += 2) {
+            int32_t a = b, c = b;
+            for (int i = 0; i < NW; i++) {
+                uint32_t e = we[i], o = wo[i];
+                a = d_smlad(xp[2 * i], e, a);
+                c = d_smlad(xp[2 * NW + 2 * i], e, c);
+                a = d_smlad(xp[2 * i + 1], o, a);
+                c = d_smlad(xp[2 * NW + 2 * i + 1], o, c);
+            }
+            xp += 4 * NW;
+            po[0] = req2d(a, m, sh, ozp, lo, hi, fast, full);
+            po[cout] = req2d(c, m, sh, ozp, lo, hi, fast, full);
+            po += 2 * cout;
+        }
+#endif
+        for (; x < w; x++) {
             int32_t a = b;
             for (int i = 0; i < NW; i++) {
                 a = d_smlad(xp[2 * i], we[i], a);
@@ -638,6 +667,16 @@ void k_cc_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to,
         cc_body(L, ti, to, rows, out, 3, 5, 3, 1, 1);
         return;
     }
+    if (L->k_h == 3 && nwk == 5 && stepw == 3 && L_FAST2(L)) {
+        if (full) cc_body(L, ti, to, rows, out, 3, 5, 3, 2, 1);
+        else cc_body(L, ti, to, rows, out, 3, 5, 3, 2, 0);
+        return;
+    }
+    if (L_FAST2(L)) {
+        if (full) cc_body(L, ti, to, rows, out, 0, 0, 0, 2, 1);
+        else cc_body(L, ti, to, rows, out, 0, 0, 0, 2, 0);
+        return;
+    }
     if (L_FAST(L)) {
         if (full) cc_body(L, ti, to, rows, out, 0, 0, 0, 1, 1);
         else cc_body(L, ti, to, rows, out, 0, 0, 0, 1, 0);
@@ -854,6 +893,11 @@ int k_selftest_rq(uint32_t seed)
         s = s * 1664525u + 1013904223u;
         int rs = 1 + (int)(s % 31u);
         if (rq_fast(acc, m, rs) != mbqm(acc, m, -rs)) return i + 1;
+        s = s * 1664525u + 1013904223u;
+        int sh = (int)(s % 39u) - 31;
+        int ls = sh > 0 ? sh : 0;
+        int32_t a1 = acc >> (1 + ls);
+        if (rq_gen(2 * a1, m, sh) != mbqm(a1, m, sh)) return -(i + 1);
     }
     return 0;
 }

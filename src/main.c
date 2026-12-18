@@ -150,6 +150,51 @@ static uint32_t layer_macs(int l)
 }
 #endif
 
+static void put_i(int32_t v)
+{
+    if (v < 0) {
+        uart_putc('-');
+        v = -v;
+    }
+    uart_putu((uint32_t)v);
+}
+
+static void print_fast_reason(int l)
+{
+    const nn_layer_t *L = &nn_layers[l];
+    const nn_tensor_t *ti = &nn_tensors[L->in[0]], *to = &nn_tensors[L->out];
+    const int oc = to->c;
+    const int K = L->op == OP_CONV ? L->k_h * L->k_w * ti->c : L->k_h * L->k_w;
+    int smin = 99, smax = -99, nbad_s = 0, nbad_b = 0;
+    uint32_t worst = 0;
+    for (int c = 0; c < oc; c++) {
+        int sh = L->shift[c];
+        if (sh < smin) smin = sh;
+        if (sh > smax) smax = sh;
+        if (sh > -1 || sh < -22) nbad_s++;
+        uint32_t sum = 0;
+        for (int k = 0; k < K; k++) {
+            int w = L->op == OP_CONV ? L->w[c * K + k] : L->w[k * oc + c];
+            sum += (uint32_t)(w < 0 ? -w : w);
+        }
+        uint32_t bb = (uint32_t)(L->b[c] < 0 ? -L->b[c] : L->b[c]);
+        uint64_t t = (uint64_t)sum * 255u + bb;
+        if (t >= (1ull << 30)) nbad_b++;
+        if (t > worst) worst = t > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)t;
+    }
+    uart_puts("  shift ");
+    put_i(smin);
+    uart_puts("..");
+    put_i(smax);
+    uart_puts(" (bad ch ");
+    uart_putu((uint32_t)nbad_s);
+    uart_puts(")  bound ");
+    uart_putu(worst);
+    uart_puts(" / 1073741824 (bad ch ");
+    uart_putu((uint32_t)nbad_b);
+    uart_puts(")");
+}
+
 static void print_kernels(void)
 {
     uart_puts("layer  op        kernel                 fast-rq\n");
@@ -165,7 +210,8 @@ static void print_kernels(void)
         const char *kn = nn_kernel_name(l);
         uart_puts(kn);
         for (int k = (int)strlen(kn); k < 23; k++) uart_putc(' ');
-        if (nn_layers[l].op == OP_CONV || nn_layers[l].op == OP_DW) uart_puts(nn_layer_fast(l) ? "yes" : "NO");
+        if (nn_layers[l].op == OP_CONV || nn_layers[l].op == OP_DW) uart_puts(nn_layer_fast(l) == 1 ? "yes" : nn_layer_fast(l) == 2 ? "yes (any shift)" : "NO");
+        if ((nn_layers[l].op == OP_CONV || nn_layers[l].op == OP_DW) && nn_layer_fast(l) != 1) print_fast_reason(l);
         uart_puts("\n");
     }
     uart_puts("\n");
