@@ -31,10 +31,17 @@ static uint8_t lut_ready;
 static int16_t w16_pool[NN_W16_POOL] __attribute__((aligned(4)));
 uint8_t nn_fast_tab[NN_N_LAYERS];
 const int16_t *nn_w16_tab[NN_N_LAYERS];
+#define NN_CHM_POOL 256
+static uint8_t chm_pool[NN_CHM_POOL];
+static int8_t chc_pool[NN_CHM_POOL];
+static int chm_used;
+const uint8_t *nn_chm_tab[NN_N_LAYERS];
+const int8_t *nn_chc_tab[NN_N_LAYERS];
 
 static void fast_init(void)
 {
     int used = 0;
+    chm_used = 0;
     for (int l = 0; l < NN_N_LAYERS; l++) {
         const nn_layer_t *L = &nn_layers[l];
         nn_fast_tab[l] = 0;
@@ -43,21 +50,34 @@ static void fast_init(void)
         const nn_tensor_t *ti = &nn_tensors[L->in[0]], *to = &nn_tensors[L->out];
         const int oc = to->c;
         const int K = L->op == OP_CONV ? L->k_h * L->k_w * ti->c : L->k_h * L->k_w;
+        const int spatial = L->op == OP_CONV && (L->k_h > 1 || L->k_w > 1);
         int ok = 1, ok2 = 1;
-        for (int c = 0; c < oc && ok2; c++) {
+        uint8_t *cm = (spatial && chm_used + oc <= NN_CHM_POOL) ? chm_pool + chm_used : 0;
+        int8_t *cv = cm ? chc_pool + chm_used : 0;
+        for (int c = 0; c < oc; c++) {
             if (L->shift[c] > -1 || L->shift[c] < -22) ok = 0;
-            if (L->shift[c] > 7 || L->shift[c] < -31) ok2 = 0;
-            const int ls = L->shift[c] > 0 ? L->shift[c] : 0;
             int64_t sum = 0;
             for (int k = 0; k < K; k++) {
                 int w = L->op == OP_CONV ? L->w[c * K + k] : L->w[k * oc + c];
                 sum += w < 0 ? -w : w;
             }
             int64_t bb = L->b[c] < 0 ? -(int64_t)L->b[c] : L->b[c];
-            if (sum * 255 + bb >= (1ll << 30)) ok = 0;
-            if ((sum * 255 + bb) << ls >= (1ll << 30)) ok2 = 0;
+            int64_t bound = sum * 255 + bb;
+            if (bound >= (1ll << 30)) ok = 0;
+            int g = k_ch_gen_ok(L->shift[c], bound);
+            if (!g) ok2 = 0;
+            if (cm) {
+                cm[c] = sum == 0 ? 2 : g ? 1 : 0;
+                cv[c] = sum == 0 ? k_req_const(L, c, to->zp) : 0;
+            }
         }
-        nn_fast_tab[l] = (uint8_t)(ok ? 1 : (ok2 && L->op == OP_CONV && (L->k_h > 1 || L->k_w > 1)) ? 2 : 0);
+        int mode = ok ? 1 : (ok2 && spatial) ? 2 : cm ? 3 : 0;
+        nn_fast_tab[l] = (uint8_t)mode;
+        if (mode == 3) {
+            nn_chm_tab[l] = cm;
+            nn_chc_tab[l] = cv;
+            chm_used += oc;
+        }
         if (L->op == OP_CONV && (L->k_h > 1 || L->k_w > 1) && L->k_w * ti->c <= 32) {
             if (L->w16) {
                 nn_w16_tab[l] = L->w16;
@@ -433,3 +453,16 @@ const char *nn_kernel_name(int l)
 }
 
 uint8_t nn_layer_fast(int l) { return nn_fast_tab[l]; }
+
+int nn_layer_chan_counts(int l, int *nfast, int *nconst, int *nslow)
+{
+    *nfast = *nconst = *nslow = 0;
+    if (nn_fast_tab[l] != 3) return 0;
+    const int oc = nn_tensors[nn_layers[l].out].c;
+    for (int c = 0; c < oc; c++) {
+        if (nn_chm_tab[l][c] == 1) (*nfast)++;
+        else if (nn_chm_tab[l][c] == 2) (*nconst)++;
+        else (*nslow)++;
+    }
+    return 1;
+}

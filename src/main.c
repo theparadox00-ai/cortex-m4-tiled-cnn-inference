@@ -210,7 +210,18 @@ static void print_kernels(void)
         const char *kn = nn_kernel_name(l);
         uart_puts(kn);
         for (int k = (int)strlen(kn); k < 23; k++) uart_putc(' ');
-        if (nn_layers[l].op == OP_CONV || nn_layers[l].op == OP_DW) uart_puts(nn_layer_fast(l) == 1 ? "yes" : nn_layer_fast(l) == 2 ? "yes (any shift)" : "NO");
+        if (nn_layers[l].op == OP_CONV || nn_layers[l].op == OP_DW) uart_puts(nn_layer_fast(l) == 1 ? "yes" : nn_layer_fast(l) == 2 ? "yes (any shift)" : nn_layer_fast(l) == 3 ? "per channel" : "NO");
+        {
+            int nf, nc, ns;
+            if (nn_layer_chan_counts(l, &nf, &nc, &ns)) {
+                uart_puts(" fast ");
+                uart_putu((uint32_t)nf);
+                uart_puts(" const ");
+                uart_putu((uint32_t)nc);
+                uart_puts(" slow ");
+                uart_putu((uint32_t)ns);
+            }
+        }
         if ((nn_layers[l].op == OP_CONV || nn_layers[l].op == OP_DW) && nn_layer_fast(l) != 1) print_fast_reason(l);
         uart_puts("\n");
     }

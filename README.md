@@ -152,3 +152,36 @@ following an offline tiling plan.
 - ARM build (-O3): 0 warnings. Flash text 215,493 -> 232,345 B, RAM unchanged.
 - Result (-O3, on the board): 3,646 ms per inference, same input image as the
   v2 run (3,651.77 ms).
+
+### v4 - first conv (#03) per channel: fast, constant or slow
+- Mistake 1: #03 picked one requantization mode for the whole layer. Five of
+  its 16 channels are dead (all weights zero, bias near 2^30), and they
+  forced all 16 channels onto the slow exact path.
+- Mistake 2 (bug): the slow path doubled the bias like the fast path does. For
+  a bias near 2^30 the doubled value overflows int32, so one dead channel of
+  #03 came out -128 instead of -121 on every pixel. The final output did not
+  change on our inputs, but #03 was not bit-exact.
+- Learned: decide per channel, not per layer. A channel with all-zero weights
+  is a constant: its output is the requantized bias, the same for every pixel.
+- Changes (src/kernels.c, src/engine.c):
+  - New mode 3 for spatial conv layers: at boot every channel is marked
+    fast (exact `rq_gen` fits), constant (all weights zero, value computed
+    once with the TFLite formula) or slow.
+  - Constant channels just write their value; fast channels use `rq_gen`;
+    slow channels add the bias once, without doubling, then requantize
+    exactly. This fixes the overflow.
+  - The mode 2 and mode 3 row-buffer kernels are separate non-inlined
+    functions so each gets its own compiled loop.
+- Changes (src/main.c): the kernel table prints "per channel" with the
+  number of fast, constant and slow channels. On the real model #03 shows
+  fast 11, const 5, slow 0.
+- Check: host build on the real model and ssss.bin: all 55 tensors now equal
+  TFLite BUILTIN_REF (v1 to v3: 54 of 55, #03 was the one), output -108.
+  Cortex-M4 build under QEMU: same tensors. Test copy of the model with
+  biases changed so #03 has fast, constant and slow channels at once: every
+  tensor equals the plain reference conv.
+- ARM build (-O3): 0 warnings. Flash text 232,345 -> 242,041 B,
+  RAM +948 B (channel tables).
+- Result (-O3, on the board): 3,278.86 ms per inference, same output as v3
+  (q = -42, p = 0.336). Group 1 (with #03): 1,660.92 -> 1,311.27 ms.
+  SD wait 5.32 ms.
