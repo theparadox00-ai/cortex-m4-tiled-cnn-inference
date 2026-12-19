@@ -6,6 +6,9 @@ extern uint8_t nn_fast_tab[];
 extern const int16_t *nn_w16_tab[];
 #define L_FAST(L) (nn_fast_tab[(L) - nn_layers] == 1)
 #define L_FAST2(L) (nn_fast_tab[(L) - nn_layers] == 2)
+#define L_FAST3(L) (nn_fast_tab[(L) - nn_layers] == 3)
+extern const uint8_t *nn_chm_tab[];
+extern const int8_t *nn_chc_tab[];
 #define L_W16(L) (nn_w16_tab[(L) - nn_layers])
 
 #define PW_MAX_CIN 256
@@ -83,7 +86,7 @@ NN_AI int32_t rq_gen(int32_t acc2, int32_t m, int sh)
 NN_AI int8_t req2d(int32_t acc2, int32_t m, int sh, int32_t ozp, int lo, int hi, const int fast, const int full)
 {
     int32_t v;
-    if (fast == 2) {
+    if (fast == 2 || fast == 3) {
         v = rq_gen(acc2, m, sh) + ozp;
     } else if (fast) {
         const int rs = -sh;
@@ -578,12 +581,34 @@ NN_AI void cc_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t
     const int lo = L->act_min, hi = L->act_max;
     const uint32_t *R[4];
     for (int ky = 0; ky < kh; ky++) R[ky] = (const uint32_t *)(scr + ky * RB);
+    const uint8_t *chm = fast == 3 ? nn_chm_tab[L - nn_layers] : 0;
+    const int8_t *chc = fast == 3 ? nn_chc_tab[L - nn_layers] : 0;
     for (int co = 0; co < cout; co++) {
         const uint32_t *wc = (const uint32_t *)(L_W16(L) + co * kh * KP);
         const int32_t b = 2 * L->b[co], m = L->mult[co];
         const int sh = L->shift[co];
         int8_t *po = out + co;
         int ox = 0;
+        if (fast == 3 && chm[co] == 2) {
+            const int8_t cv = chc[co];
+            for (int x = 0; x < ow; x++) po[x * cout] = cv;
+            continue;
+        }
+        if (fast == 3 && chm[co] == 0) {
+            for (; ox < ow; ox++) {
+                int32_t a0 = 0;
+                const uint32_t *wp = wc;
+                for (int ky = 0; ky < kh; ky++) {
+                    const uint32_t *x = R[ky] + ox * stepw;
+                    for (int i = 0; i < nwk; i++) a0 = d_smlad(x[i], wp[i], a0);
+                    wp += nwk;
+                }
+                const int32_t acc = (int32_t)((uint32_t)(a0 >> 1) + (uint32_t)L->b[co]);
+                *po = req2(acc, m, sh, ozp, lo, hi, 0, full);
+                po += cout;
+            }
+            continue;
+        }
         if (KH_ == 3 && NWK_ == 5) {
             for (; ox + 3 < ow; ox += 4) {
                 int32_t a0 = b, a1 = b, a2 = b, a3 = b;
@@ -651,6 +676,37 @@ NN_AI void cc_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t
     }
 }
 
+__attribute__((noinline)) static void cc_gen3_s(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, int full)
+{
+    if (full) cc_body(L, ti, to, rows, out, 3, 5, 3, 3, 1);
+    else cc_body(L, ti, to, rows, out, 3, 5, 3, 3, 0);
+}
+__attribute__((noinline)) static void cc_gen3_g(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, int full)
+{
+    if (full) cc_body(L, ti, to, rows, out, 0, 0, 0, 3, 1);
+    else cc_body(L, ti, to, rows, out, 0, 0, 0, 3, 0);
+}
+__attribute__((noinline)) static void cc_gen2_s(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, int full)
+{
+    if (full) cc_body(L, ti, to, rows, out, 3, 5, 3, 2, 1);
+    else cc_body(L, ti, to, rows, out, 3, 5, 3, 2, 0);
+}
+__attribute__((noinline)) static void cc_gen2_g(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, int full)
+{
+    if (full) cc_body(L, ti, to, rows, out, 0, 0, 0, 2, 1);
+    else cc_body(L, ti, to, rows, out, 0, 0, 0, 2, 0);
+}
+static void cc_row_gen(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, int mode, int full, int spec)
+{
+    if (mode == 3) {
+        if (spec) cc_gen3_s(L, ti, to, rows, out, full);
+        else cc_gen3_g(L, ti, to, rows, out, full);
+    } else {
+        if (spec) cc_gen2_s(L, ti, to, rows, out, full);
+        else cc_gen2_g(L, ti, to, rows, out, full);
+    }
+}
+
 int k_cc_ok(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to)
 {
     if (L_W16(L) == 0 || L->k_h > 4 || ((L->s_w * ti->c) & 1)) return 0;
@@ -667,14 +723,8 @@ void k_cc_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to,
         cc_body(L, ti, to, rows, out, 3, 5, 3, 1, 1);
         return;
     }
-    if (L->k_h == 3 && nwk == 5 && stepw == 3 && L_FAST2(L)) {
-        if (full) cc_body(L, ti, to, rows, out, 3, 5, 3, 2, 1);
-        else cc_body(L, ti, to, rows, out, 3, 5, 3, 2, 0);
-        return;
-    }
-    if (L_FAST2(L)) {
-        if (full) cc_body(L, ti, to, rows, out, 0, 0, 0, 2, 1);
-        else cc_body(L, ti, to, rows, out, 0, 0, 0, 2, 0);
+    if (L_FAST3(L) || L_FAST2(L)) {
+        cc_row_gen(L, ti, to, rows, out, L_FAST3(L) ? 3 : 2, full, L->k_h == 3 && nwk == 5 && stepw == 3);
         return;
     }
     if (L_FAST(L)) {
@@ -880,6 +930,19 @@ void k_fc(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, con
 void k_logistic(const nn_layer_t *L, const int8_t *in, int8_t *out, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) out[i] = L->lut[(uint8_t)in[i]];
+}
+
+int8_t k_req_const(const nn_layer_t *L, int c, int32_t ozp)
+{
+    int32_t v = mbqm(L->b[c], L->mult[c], L->shift[c]) + ozp;
+    return clampq(v, L->act_min, L->act_max);
+}
+
+int k_ch_gen_ok(int sh, int64_t bound)
+{
+    if (sh > 7 || sh < -31) return 0;
+    const int ls = sh > 0 ? sh : 0;
+    return (bound << ls) < (1ll << 30);
 }
 
 int k_selftest_rq(uint32_t seed)

@@ -20,6 +20,7 @@ int nn_fail_group(void);
 uint8_t *nn_scratch(void);
 const char *nn_kernel_name(int l);
 uint8_t nn_layer_fast(int l);
+int nn_layer_chan_counts(int l, int *nfast, int *nconst, int *nslow);
 #ifdef NN_PROFILE
 extern uint32_t nn_prof[NN_N_LAYERS];
 #endif
