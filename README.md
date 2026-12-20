@@ -185,3 +185,37 @@ following an offline tiling plan.
 - Result (-O3, on the board): 3,278.86 ms per inference, same output as v3
   (q = -42, p = 0.336). Group 1 (with #03): 1,660.92 -> 1,311.27 ms.
   SD wait 5.32 ms.
+
+### v5 - depthwise stride 2 pairs, small pointwise in fours
+- Mistake 1: the depthwise stride 2 kernel made one output per pass. Two
+  neighbouring outputs share one input column, so that column and all six
+  weight registers were loaded twice.
+- Mistake 2: small pointwise layers (3 to 8 input words) made only 2 pixels
+  per pass, so each weight register was reused only twice before the next load.
+- Mistake 3: the depthwise kernel kept 9 packed weight registers (W01, W12,
+  W02 per row). That is more than the core has free, so they spilled to the
+  stack inside the inner loop.
+- Learned: on the M4, register pressure matters as much as instruction count.
+  Reuse a loaded value as many times as the free registers allow, and no more.
+- Changes (src/kernels.c only):
+  - Depthwise stride 2: 2 outputs per pass, sharing the middle column and the
+    weights. The odd last output uses the old single loop. Turn off with
+    `DW_NO2S2`.
+  - Small pointwise with 3 to 8 input words: 4 pixels per pass, then pairs,
+    then a single pixel for the rest. Limit set by `PWS_QUAD_NW` (default 8),
+    turn off with `PWS_NO_QUAD`.
+  - Depthwise: W02 dropped. The edge taps use the top or bottom half of W01
+    or W12 with SMLATB/SMLABT, so 6 weight registers instead of 9.
+  - Tried and dropped (slower on the board): depthwise stride 1 with 4 outputs
+    per pass, first conv 2 channels x 2 pixels, 4 pixels per pass for 2-word
+    pointwise.
+- Check: host build on the real model and ssss.bin: all 55 tensors identical
+  to v4 and equal to TFLite BUILTIN_REF, output -108. Cortex-M4 build under
+  QEMU: same tensors. 3,570 random rows (random widths, input zero points,
+  missing top/bottom rows) through the v4 and v5 depthwise and pointwise
+  kernels: 0 mismatches. Requant self-test 0.
+- ARM build (-O3): 0 warnings (also with `NN_PROFILE`). kernels.c text
+  78,688 -> 94,300 B, RAM unchanged.
+- Result (-O3, on the board): 3,183.59 ms per inference (v4: 3,278.86 ms),
+  same output (q = -42, p = 0.336). Group 1: 1,275.04 ms. #03 still shows
+  fast 11, const 5, slow 0.
