@@ -13,6 +13,9 @@ extern const int8_t *nn_chc_tab[];
 
 #define PW_MAX_CIN 256
 #define SCR_HW 4352
+#ifndef PWS_QUAD_NW
+#define PWS_QUAD_NW 8
+#endif
 #ifndef PWS_MID_A
 #define PWS_MID_A 24
 #endif
@@ -251,6 +254,30 @@ NN_AI void pws_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
         const uint32_t *xp = xs;
         int8_t *po = out + co;
         int x = 0;
+#ifndef PWS_NO_QUAD
+        if (NW >= 3 && NW <= PWS_QUAD_NW) {
+            for (; x + 3 < w; x += 4) {
+                int32_t a = b, c = b, d = b, e = b;
+                for (int i = 0; i < NW; i++) {
+                    uint32_t we_ = we[i], wo_ = wo[i];
+                    a = d_smlad(xp[2 * i], we_, a);
+                    c = d_smlad(xp[2 * NW + 2 * i], we_, c);
+                    d = d_smlad(xp[4 * NW + 2 * i], we_, d);
+                    e = d_smlad(xp[6 * NW + 2 * i], we_, e);
+                    a = d_smlad(xp[2 * i + 1], wo_, a);
+                    c = d_smlad(xp[2 * NW + 2 * i + 1], wo_, c);
+                    d = d_smlad(xp[4 * NW + 2 * i + 1], wo_, d);
+                    e = d_smlad(xp[6 * NW + 2 * i + 1], wo_, e);
+                }
+                xp += 8 * NW;
+                po[0] = req2d(a, m, sh, ozp, lo, hi, fast, full);
+                po[cout] = req2d(c, m, sh, ozp, lo, hi, fast, full);
+                po[2 * cout] = req2d(d, m, sh, ozp, lo, hi, fast, full);
+                po[3 * cout] = req2d(e, m, sh, ozp, lo, hi, fast, full);
+                po += 4 * cout;
+            }
+        }
+#endif
 #ifndef PWS_NO_PAIR
         for (; x + 1 < w; x += 2) {
             int32_t a = b, c = b;
@@ -454,9 +481,9 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
         for (int j = 0; j < 4; j++) {
             const int cc = c + j;
             const int8_t *wq = L->w + cc;
-            const uint32_t W01a = pk16(2 * wq[0], 2 * wq[C]), W12a = pk16(2 * wq[C], 2 * wq[2 * C]), W02a = pk16(2 * wq[0], 2 * wq[2 * C]);
-            const uint32_t W01b = pk16(2 * wq[3 * C], 2 * wq[4 * C]), W12b = pk16(2 * wq[4 * C], 2 * wq[5 * C]), W02b = pk16(2 * wq[3 * C], 2 * wq[5 * C]);
-            const uint32_t W01c = pk16(2 * wq[6 * C], 2 * wq[7 * C]), W12c = pk16(2 * wq[7 * C], 2 * wq[8 * C]), W02c = pk16(2 * wq[6 * C], 2 * wq[8 * C]);
+            const uint32_t W01a = pk16(2 * wq[0], 2 * wq[C]), W12a = pk16(2 * wq[C], 2 * wq[2 * C]);
+            const uint32_t W01b = pk16(2 * wq[3 * C], 2 * wq[4 * C]), W12b = pk16(2 * wq[4 * C], 2 * wq[5 * C]);
+            const uint32_t W01c = pk16(2 * wq[6 * C], 2 * wq[7 * C]), W12c = pk16(2 * wq[7 * C], 2 * wq[8 * C]);
             const int32_t b = 2 * L->b[cc], m = L->mult[cc];
             const int sh = L->shift[cc];
             const uint32_t *P = buf + j * CH;
@@ -465,12 +492,12 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
                 int k = 0;
                 for (; 2 * k + 1 < ow; k++) {
                     int32_t a0 = b, a1 = b;
-                    a0 = d_smlatb(P[0], W02a, a0); a0 = d_smlad(P[3], W12a, a0);
-                    a1 = d_smlad(P[3], W01a, a1); a1 = d_smlabt(P[6], W02a, a1);
-                    a0 = d_smlatb(P[1], W02b, a0); a0 = d_smlad(P[4], W12b, a0);
-                    a1 = d_smlad(P[4], W01b, a1); a1 = d_smlabt(P[7], W02b, a1);
-                    a0 = d_smlatb(P[2], W02c, a0); a0 = d_smlad(P[5], W12c, a0);
-                    a1 = d_smlad(P[5], W01c, a1); a1 = d_smlabt(P[8], W02c, a1);
+                    a0 = d_smlatb(P[0], W01a, a0); a0 = d_smlad(P[3], W12a, a0);
+                    a1 = d_smlad(P[3], W01a, a1); a1 = d_smlabt(P[6], W12a, a1);
+                    a0 = d_smlatb(P[1], W01b, a0); a0 = d_smlad(P[4], W12b, a0);
+                    a1 = d_smlad(P[4], W01b, a1); a1 = d_smlabt(P[7], W12b, a1);
+                    a0 = d_smlatb(P[2], W01c, a0); a0 = d_smlad(P[5], W12c, a0);
+                    a1 = d_smlad(P[5], W01c, a1); a1 = d_smlabt(P[8], W12c, a1);
                     P += 3;
                     po[0] = req2d(a0, m, sh, ozp, lo, hi, fast, full);
                     po[C] = req2d(a1, m, sh, ozp, lo, hi, fast, full);
@@ -478,17 +505,37 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
                 }
                 if (2 * k < ow) {
                     int32_t a0 = b;
-                    a0 = d_smlatb(P[0], W02a, a0); a0 = d_smlad(P[3], W12a, a0);
-                    a0 = d_smlatb(P[1], W02b, a0); a0 = d_smlad(P[4], W12b, a0);
-                    a0 = d_smlatb(P[2], W02c, a0); a0 = d_smlad(P[5], W12c, a0);
+                    a0 = d_smlatb(P[0], W01a, a0); a0 = d_smlad(P[3], W12a, a0);
+                    a0 = d_smlatb(P[1], W01b, a0); a0 = d_smlad(P[4], W12b, a0);
+                    a0 = d_smlatb(P[2], W01c, a0); a0 = d_smlad(P[5], W12c, a0);
                     po[0] = req2d(a0, m, sh, ozp, lo, hi, fast, full);
                 }
             } else {
-                for (int p = 0; p < ow; p++) {
+                int p = 0;
+#ifndef DW_NO2S2
+                for (; p + 1 < ow; p += 2) {
+                    int32_t a = b, c2 = b;
+                    uint32_t q3, q6, q9;
+                    q3 = P[3]; q6 = P[6]; q9 = P[9];
+                    a = d_smlad(q3, W01a, a); a = d_smlabt(q6, W12a, a);
+                    c2 = d_smlad(q6, W01a, c2); c2 = d_smlabt(q9, W12a, c2);
+                    q3 = P[4]; q6 = P[7]; q9 = P[10];
+                    a = d_smlad(q3, W01b, a); a = d_smlabt(q6, W12b, a);
+                    c2 = d_smlad(q6, W01b, c2); c2 = d_smlabt(q9, W12b, c2);
+                    q3 = P[5]; q6 = P[8]; q9 = P[11];
+                    a = d_smlad(q3, W01c, a); a = d_smlabt(q6, W12c, a);
+                    c2 = d_smlad(q6, W01c, c2); c2 = d_smlabt(q9, W12c, c2);
+                    P += 6;
+                    po[0] = req2d(a, m, sh, ozp, lo, hi, fast, full);
+                    po[C] = req2d(c2, m, sh, ozp, lo, hi, fast, full);
+                    po += 2 * C;
+                }
+#endif
+                for (; p < ow; p++) {
                     int32_t a = b;
-                    a = d_smlad(P[3], W01a, a); a = d_smlabt(P[6], W02a, a);
-                    a = d_smlad(P[4], W01b, a); a = d_smlabt(P[7], W02b, a);
-                    a = d_smlad(P[5], W01c, a); a = d_smlabt(P[8], W02c, a);
+                    a = d_smlad(P[3], W01a, a); a = d_smlabt(P[6], W12a, a);
+                    a = d_smlad(P[4], W01b, a); a = d_smlabt(P[7], W12b, a);
+                    a = d_smlad(P[5], W01c, a); a = d_smlabt(P[8], W12c, a);
                     P += 3;
                     *po = req2d(a, m, sh, ozp, lo, hi, fast, full);
                     po += C;
