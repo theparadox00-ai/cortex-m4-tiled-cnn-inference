@@ -219,3 +219,34 @@ following an offline tiling plan.
 - Result (-O3, on the board): 3,183.59 ms per inference (v4: 3,278.86 ms),
   same output (q = -42, p = 0.336). Group 1: 1,275.04 ms. #03 still shows
   fast 11, const 5, slow 0.
+
+### v6 - depthwise #04 skips the 5 dead channels from #03
+- Mistake: v4 found that 5 of the 16 channels of #03 are constant (all
+  weights zero), but the next layer, depthwise #04, still did the full 3x3
+  multiply-accumulate on them for every pixel. A constant input gives a
+  constant output, apart from the border pixels.
+- Learned: once a channel is known to be constant, carry that fact into the
+  next layer instead of recomputing it.
+- Changes (src/kernels.c):
+  - New `dw_const_ch`: for a constant input channel it computes the output
+    once for the middle pixels and once for each border case (missing left or
+    right tap, missing top or bottom row), then just fills the row. No
+    multiplies per pixel.
+  - The depthwise pair kernel checks the producer layer's per-channel table
+    and calls `dw_const_ch` for constant channels. This version is a separate
+    non-inlined function (`dwp_ck`), so other depthwise layers keep their old
+    code unchanged.
+- Changes (src/engine.c): a first conv layer with any constant channel now
+  always uses per-channel mode 3, even if all its channels would pass the fast
+  check, so the next layer can see the table. The kernel table prints
+  "dw pair s1 +const" for #04.
+- Check: host build on the real model and ssss.bin: all 55 tensors identical
+  to v5 and equal to TFLite BUILTIN_REF, output -108. Cortex-M4 build under
+  QEMU: same tensors. Test copy of the model with changed #03 biases (fast 10,
+  const 5, slow 1): all 55 tensors equal a reference build with #03 on the
+  plain scalar conv and no constant skip. Requant self-test 0.
+- ARM build (-O3): 0 warnings (also with `NN_PROFILE`). kernels.c text
+  94,300 -> 96,612 B, engine.c 6,165 -> 6,317 B, RAM unchanged.
+- Result (-O3, on the board): 3,154.84 ms per inference (v5: 3,183.59 ms),
+  same output (q = -42, p = 0.336). Group 1: 1,275.04 -> 1,252.50 ms.
+  SD wait 5.33 ms.
