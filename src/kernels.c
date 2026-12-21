@@ -430,9 +430,44 @@ static void dw_ref(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t
     }
 }
 
+NN_AI int8_t dw_const_val(const nn_layer_t *L, const nn_tensor_t *to, const int8_t *const *rows, int cc, int32_t xv, int mask)
+{
+    const int C = to->c;
+    int32_t sw = 0;
+    for (int ky = 0; ky < 3; ky++) {
+        if (!rows[ky]) continue;
+        for (int kx = 0; kx < 3; kx++)
+            if (mask & (1 << kx)) sw += L->w[(ky * 3 + kx) * C + cc];
+    }
+    int32_t acc = L->b[cc] + xv * sw;
+    return clampq(mbqm(acc, L->mult[cc], L->shift[cc]) + to->zp, L->act_min, L->act_max);
+}
+
+__attribute__((noinline)) static void dw_const_ch(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, int cc, int8_t v)
+{
+    const int C = to->c, iw = ti->w, ow = to->w, S = L->s_w, pl = L->pad_l;
+    const int32_t xv = (int32_t)v - ti->zp;
+    const int8_t vmid = dw_const_val(L, to, rows, cc, xv, 7);
+    for (int x = 0; x < ow; x++) {
+        const int ix0 = x * S - pl;
+        if (ix0 >= 0 && ix0 + 2 < iw) {
+            int xe = (iw - 3 + pl) / S;
+            if (xe > ow - 1) xe = ow - 1;
+            int8_t *q = out + x * C + cc;
+            for (; x <= xe; x++, q += C) *q = vmid;
+            x--;
+            continue;
+        }
+        int mask = 0;
+        for (int kx = 0; kx < 3; kx++)
+            if (ix0 + kx >= 0 && ix0 + kx < iw) mask |= 1 << kx;
+        out[x * C + cc] = dw_const_val(L, to, rows, cc, xv, mask);
+    }
+}
+
 NN_AI uint32_t pk16(int32_t lo, int32_t hi) { return ((uint32_t)lo & 0xFFFFu) | ((uint32_t)hi << 16); }
 
-NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, const int S, const int fast, const int full)
+NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, const int S, const int fast, const int full, const int CK)
 {
     const int C = to->c, iw = ti->w, ow = to->w;
     const int32_t ozp = to->zp;
@@ -442,6 +477,9 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
     const int npair = iw >> 1;
     uint32_t *buf = (uint32_t *)scr;
     const int CH = 3 * LBW;
+    const int pl_ = ti->prod_layer;
+    const uint8_t *icm = (CK && pl_ >= 0 && nn_fast_tab[pl_] == 3) ? nn_chm_tab[pl_] : 0;
+    const int8_t *icv = icm ? nn_chc_tab[pl_] : 0;
     for (int c = 0; c < C; c += 4) {
         for (int ky = 0; ky < 3; ky++) {
             uint32_t *B0 = buf + ky, *B1 = B0 + CH, *B2 = B1 + CH, *B3 = B2 + CH;
@@ -480,6 +518,10 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
         }
         for (int j = 0; j < 4; j++) {
             const int cc = c + j;
+            if (icm && icm[cc] == 2) {
+                dw_const_ch(L, ti, to, rows, out, cc, icv[cc]);
+                continue;
+            }
             const int8_t *wq = L->w + cc;
             const uint32_t W01a = pk16(2 * wq[0], 2 * wq[C]), W12a = pk16(2 * wq[C], 2 * wq[2 * C]);
             const uint32_t W01b = pk16(2 * wq[3 * C], 2 * wq[4 * C]), W12b = pk16(2 * wq[4 * C], 2 * wq[5 * C]);
@@ -545,6 +587,11 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
     }
 }
 
+__attribute__((noinline)) static void dwp_ck(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out)
+{
+    dwp_body(L, ti, to, rows, out, 1, 1, 1, 1);
+}
+
 int k_dwp_ok(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to)
 {
     if (L->k_h != 3 || L->k_w != 3 || L->s_w != L->s_h || (to->c & 3)) return 0;
@@ -565,16 +612,21 @@ void k_dw_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to,
     const int full = L->act_min == -128 && L->act_max == 127;
     if (k_dwp_ok(L, ti, to)) {
         const int S = L->s_w;
+        const int pl_ = ti->prod_layer;
+        if (pl_ >= 0 && nn_fast_tab[pl_] == 3 && S == 1 && L_FAST(L) && full) {
+            dwp_ck(L, ti, to, rows, out);
+            return;
+        }
         if (S == 1) {
-            if (L_FAST(L) && full) dwp_body(L, ti, to, rows, out, 1, 1, 1);
-            else if (L_FAST(L)) dwp_body(L, ti, to, rows, out, 1, 1, 0);
-            else if (full) dwp_body(L, ti, to, rows, out, 1, 0, 1);
-            else dwp_body(L, ti, to, rows, out, 1, 0, 0);
+            if (L_FAST(L) && full) dwp_body(L, ti, to, rows, out, 1, 1, 1, 0);
+            else if (L_FAST(L)) dwp_body(L, ti, to, rows, out, 1, 1, 0, 0);
+            else if (full) dwp_body(L, ti, to, rows, out, 1, 0, 1, 0);
+            else dwp_body(L, ti, to, rows, out, 1, 0, 0, 0);
         } else {
-            if (L_FAST(L) && full) dwp_body(L, ti, to, rows, out, 2, 1, 1);
-            else if (L_FAST(L)) dwp_body(L, ti, to, rows, out, 2, 1, 0);
-            else if (full) dwp_body(L, ti, to, rows, out, 2, 0, 1);
-            else dwp_body(L, ti, to, rows, out, 2, 0, 0);
+            if (L_FAST(L) && full) dwp_body(L, ti, to, rows, out, 2, 1, 1, 0);
+            else if (L_FAST(L)) dwp_body(L, ti, to, rows, out, 2, 1, 0, 0);
+            else if (full) dwp_body(L, ti, to, rows, out, 2, 0, 1, 0);
+            else dwp_body(L, ti, to, rows, out, 2, 0, 0, 0);
         }
         return;
     }

@@ -51,7 +51,7 @@ static void fast_init(void)
         const int oc = to->c;
         const int K = L->op == OP_CONV ? L->k_h * L->k_w * ti->c : L->k_h * L->k_w;
         const int spatial = L->op == OP_CONV && (L->k_h > 1 || L->k_w > 1);
-        int ok = 1, ok2 = 1;
+        int ok = 1, ok2 = 1, nconst = 0;
         uint8_t *cm = (spatial && chm_used + oc <= NN_CHM_POOL) ? chm_pool + chm_used : 0;
         int8_t *cv = cm ? chc_pool + chm_used : 0;
         for (int c = 0; c < oc; c++) {
@@ -69,9 +69,10 @@ static void fast_init(void)
             if (cm) {
                 cm[c] = sum == 0 ? 2 : g ? 1 : 0;
                 cv[c] = sum == 0 ? k_req_const(L, c, to->zp) : 0;
+                if (cm[c] == 2) nconst++;
             }
         }
-        int mode = ok ? 1 : (ok2 && spatial) ? 2 : cm ? 3 : 0;
+        int mode = (cm && nconst) ? 3 : ok ? 1 : (ok2 && spatial) ? 2 : cm ? 3 : 0;
         nn_fast_tab[l] = (uint8_t)mode;
         if (mode == 3) {
             nn_chm_tab[l] = cm;
@@ -435,7 +436,10 @@ const char *nn_kernel_name(int l)
         if (k_cc_ok(L, ti, to)) return "conv row-buffer";
         return "conv SCALAR";
     case OP_DW:
-        if (k_dwp_ok(L, ti, to)) return L->s_w == 1 ? "dw pair s1" : "dw pair s2";
+        if (k_dwp_ok(L, ti, to)) {
+            if (L->s_w == 1 && ti->prod_layer >= 0 && nn_fast_tab[ti->prod_layer] == 3) return "dw pair s1 +const";
+            return L->s_w == 1 ? "dw pair s1" : "dw pair s2";
+        }
         if (to->c & 3) return "dw SCALAR";
         return "dw 4ch";
     case OP_MUL:
