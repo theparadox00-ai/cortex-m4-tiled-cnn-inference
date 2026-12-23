@@ -395,6 +395,116 @@ NN_AI void pwc_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
     }
 }
 
+NN_AI void pwd_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out, const int NW, const int fast, const int full)
+{
+    const int cin = 4 * NW, cout = to->c, w = to->w;
+    const int32_t ozp = to->zp;
+    const int lo = L->act_min, hi = L->act_max;
+    const uint32_t off = ((uint32_t)(uint16_t)(-ti->zp)) * 0x00010001u;
+    const int CHP = ((SCR_HW - 384) / cin) & ~3;
+    uint32_t *xs = (uint32_t *)scr;
+    uint32_t *wx = (uint32_t *)(scr + SCR_HW - 384);
+    for (int x0 = 0; x0 < w; x0 += CHP) {
+        const int cw = w - x0 < CHP ? w - x0 : CHP;
+        for (int x = 0; x < cw; x++) {
+            const int8_t *p = in + (x0 + x) * cin;
+            uint32_t *q = xs + x * 2 * NW;
+            for (int i = 0; i < NW; i++) {
+                uint32_t v = d_rd32(p + 4 * i);
+                uint32_t t;
+                t = d_sxtab16(off, v); q[2 * i] = d_sadd16(t, t);
+                t = d_sxtab16_ror8(off, v); q[2 * i + 1] = d_sadd16(t, t);
+            }
+        }
+        for (int co = 0; co < cout; co += 2) {
+            const int8_t *wa = L->w + co * cin, *wb = wa + cin;
+            for (int i = 0; i < NW; i++) {
+                uint32_t v = d_rd32(wa + 4 * i), u = d_rd32(wb + 4 * i);
+                wx[4 * i] = d_sxtb16(v);
+                wx[4 * i + 1] = d_sxtb16(u);
+                wx[4 * i + 2] = d_sxtb16_ror8(v);
+                wx[4 * i + 3] = d_sxtb16_ror8(u);
+            }
+            const int32_t ba = 2 * L->b[co], bb = 2 * L->b[co + 1];
+            const int32_t ma = L->mult[co], mb = L->mult[co + 1];
+            const int sa = L->shift[co], sb = L->shift[co + 1];
+            const uint32_t *xp = xs;
+            int8_t *po = out + x0 * cout + co;
+            int x = 0;
+            for (; x + 3 < cw; x += 4) {
+                int32_t a0 = ba, a1 = ba, a2 = ba, a3 = ba, c0 = bb, c1 = bb, c2 = bb, c3 = bb;
+                const uint32_t *wp = wx;
+                for (int i = 0; i < 2 * NW; i++) {
+                    const uint32_t A = wp[0], B = wp[1];
+                    wp += 2;
+                    uint32_t X;
+                    X = xp[i]; a0 = d_smlad(X, A, a0); c0 = d_smlad(X, B, c0);
+                    X = xp[i + 2 * NW]; a1 = d_smlad(X, A, a1); c1 = d_smlad(X, B, c1);
+                    X = xp[i + 4 * NW]; a2 = d_smlad(X, A, a2); c2 = d_smlad(X, B, c2);
+                    X = xp[i + 6 * NW]; a3 = d_smlad(X, A, a3); c3 = d_smlad(X, B, c3);
+                }
+                xp += 8 * NW;
+                po[0] = req2d(a0, ma, sa, ozp, lo, hi, fast, full);
+                po[1] = req2d(c0, mb, sb, ozp, lo, hi, fast, full);
+                po[cout] = req2d(a1, ma, sa, ozp, lo, hi, fast, full);
+                po[cout + 1] = req2d(c1, mb, sb, ozp, lo, hi, fast, full);
+                po[2 * cout] = req2d(a2, ma, sa, ozp, lo, hi, fast, full);
+                po[2 * cout + 1] = req2d(c2, mb, sb, ozp, lo, hi, fast, full);
+                po[3 * cout] = req2d(a3, ma, sa, ozp, lo, hi, fast, full);
+                po[3 * cout + 1] = req2d(c3, mb, sb, ozp, lo, hi, fast, full);
+                po += 4 * cout;
+            }
+            for (; x < cw; x++) {
+                int32_t a0 = ba, c0 = bb;
+                const uint32_t *wp = wx;
+                for (int i = 0; i < 2 * NW; i++) {
+                    a0 = d_smlad(xp[i], wp[0], a0);
+                    c0 = d_smlad(xp[i], wp[1], c0);
+                    wp += 2;
+                }
+                xp += 2 * NW;
+                po[0] = req2d(a0, ma, sa, ozp, lo, hi, fast, full);
+                po[1] = req2d(c0, mb, sb, ozp, lo, hi, fast, full);
+                po += cout;
+            }
+        }
+    }
+}
+
+#ifndef PWD_SET
+#define PWD_SET(c) ((c) == 48 || (c) == 96 || (c) == 144 || (c) == 192)
+#endif
+
+static int pwd_ok(const nn_tensor_t *ti, const nn_tensor_t *to)
+{
+#ifdef PWD_OFF
+    (void)ti; (void)to;
+    return 0;
+#else
+    return PWD_SET(ti->c) && (to->c & 1) == 0;
+#endif
+}
+
+__attribute__((noinline)) static void pwd_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out)
+{
+    const int full = L->act_min == -128 && L->act_max == 127;
+    const int NW = ti->c >> 2;
+#define PWD_CASE(n)                                                   \
+    case n:                                                           \
+        if (L_FAST(L) && full) pwd_body(L, ti, to, in, out, n, 1, 1); \
+        else if (L_FAST(L)) pwd_body(L, ti, to, in, out, n, 1, 0);    \
+        else if (full) pwd_body(L, ti, to, in, out, n, 0, 1);         \
+        else pwd_body(L, ti, to, in, out, n, 0, 0);                   \
+        break;
+    switch (NW) {
+        PWD_CASE(12)
+        PWD_CASE(24)
+        PWD_CASE(36)
+        PWD_CASE(48)
+    }
+#undef PWD_CASE
+}
+
 static int pwc_ok(const nn_tensor_t *ti)
 {
 #ifdef PWC_OFF
@@ -428,6 +538,10 @@ void k_pw_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to,
     const int full = L->act_min == -128 && L->act_max == 127;
     if (k_pws_ok(ti, to)) {
         pws_row(L, ti, to, in, out);
+        return;
+    }
+    if (pwd_ok(ti, to)) {
+        pwd_row(L, ti, to, in, out);
         return;
     }
     if (pwc_ok(ti)) {

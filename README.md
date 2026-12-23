@@ -287,3 +287,34 @@ following an offline tiling plan.
   96,612 -> 102,756 B, RAM +2 KB (ADD cache).
 - Result (-O3, on the board): 3,015.22 ms per inference (v6: 3,154.84 ms),
   same output (q = -42, p = 0.336).
+
+### v8 - 4 pixels x 2 channels for wide pointwise layers
+- Mistake: the 12 pointwise layers with 48, 96, 144 or 192 input channels
+  (#08, #11, #15, #18, #22, #26, #29, #33, #37, #41, #44, #48) are the
+  biggest part of the work. The 2x2 kernel re-expanded the int8 weights to
+  int16 for every pixel pair, and v7's chunked kernel did only one output
+  channel per pass, so every loaded pixel word was used once.
+- Learned: with 8 accumulators the M4 still has enough registers. Each loaded
+  pixel word can then feed 2 output channels, and each weight pair can feed 4
+  pixels.
+- Changes (src/kernels.c only):
+  - New kernel `pwd_body`: the row is expanded to int16 in chunks in the
+    scratch buffer; the weights of 2 output channels are expanded once per
+    chunk; then 4 pixels x 2 channels are computed per pass. Leftover pixels
+    use a 1 pixel x 2 channel loop.
+  - The expanded weights live at the end of the scratch buffer, so there is
+    no extra RAM and no big stack frame.
+  - Used for 48/96/144/192 inputs with an even output count (`PWD_SET`,
+    `PWD_OFF` turns it off). It takes over the 48-channel case from v7.
+  - Tried and dropped (slower on the board): the same kernel for 8 to 32
+    inputs, where the small pointwise kernel stays faster.
+- Check: host build on the real model and ssss.bin: all 55 tensors identical
+  to v7 and equal to TFLite BUILTIN_REF, output -108. Cortex-M4 build under
+  QEMU: same tensors. Test copy of the model with changed #03 biases:
+  identical to v7. 8,783 random rows (random widths, input zero points, 2,205
+  of them on the exact rounding path) through the old and new pointwise
+  code, on host and under QEMU: 0 mismatches. Requant self-test 0.
+- ARM build (-O3): 0 warnings (also with `NN_PROFILE`). kernels.c text
+  102,756 -> 129,948 B (one copy per channel count and mode), RAM unchanged.
+- Result (-O3, on the board): 2,907.61 ms per inference (v7: 3,015.22 ms),
+  same output (q = -42, p = 0.336).
