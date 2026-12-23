@@ -250,3 +250,40 @@ following an offline tiling plan.
 - Result (-O3, on the board): 3,154.84 ms per inference (v5: 3,183.59 ms),
   same output (q = -42, p = 0.336). Group 1: 1,275.04 -> 1,252.50 ms.
   SD wait 5.33 ms.
+
+### v7 - faster ADD, hand-written depthwise row build, 48-channel pointwise
+- Mistake 1: every ADD row rebuilt both 256-entry input lookup tables, even
+  when the previous row was from the same layer with the same tables.
+- Mistake 2: the ADD output step used the slow exact rounding (two-step
+  shift with a remainder check) for every element.
+- Mistake 3: the depthwise row build (int8 -> packed int16 pairs) was spilling
+  pointers to the stack and reloading them every pair.
+- Mistake 4: pointwise layers with 48 input channels (#08, #11, #15) used the
+  generic 2x2 kernel, which reloads the same weights for every pixel pair.
+- Learned: cache what does not change between rows, and when the compiler
+  keeps spilling in a tiny hot loop, write that loop by hand.
+- Changes (src/kernels.c only):
+  - ADD: the two input tables live in a 2 KB static cache and are rebuilt
+    only when the layer changes (`ADD_NO_CACHE` turns it off).
+  - ADD: output rounding uses SMMULR with the zero point folded into the
+    rounding constant and SSAT, which gives exactly the same result as the
+    TFLite formula (`ADD_NO_FASTRQ` turns it off).
+  - Depthwise row build: a small inline-asm loop (SXTAB16 + PKHBT/PKHTB,
+    post-increment stores) with no stack reloads (`DW_NO_ASM_BUILD` turns it
+    off).
+  - New chunked pointwise kernel for 48 input channels: converts a chunk of
+    pixels once, keeps one output channel's 24 weight words in a local array
+    and computes 4 pixels per pass (`PWC_OFF` turns it off).
+  - Tried and dropped (slower on the board): the same chunked kernel for
+    96/144/192 inputs, and a pointer-stepped C version of the row build.
+- Check: host build on the real model and ssss.bin: all 55 tensors identical
+  to v6 and equal to TFLite BUILTIN_REF, output -108. Cortex-M4 build under
+  QEMU: same tensors (this runs the asm loop). Test copy of the model with
+  changed #03 biases: identical to v6. Random rows, on host and under QEMU:
+  2,561 ADD/SUB rows (random zero points, multipliers, shifts, clamps) and
+  1,142 48-channel pointwise rows vs the old code, 3,570 depthwise and small
+  pointwise rows vs the C build loop: 0 mismatches. Requant self-test 0.
+- ARM build (-O3): 0 warnings (also with `NN_PROFILE`). kernels.c text
+  96,612 -> 102,756 B, RAM +2 KB (ADD cache).
+- Result (-O3, on the board): 3,015.22 ms per inference (v6: 3,154.84 ms),
+  same output (q = -42, p = 0.336).

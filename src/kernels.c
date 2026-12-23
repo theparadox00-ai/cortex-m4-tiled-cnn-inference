@@ -334,11 +334,104 @@ int k_pws_ok(const nn_tensor_t *ti, const nn_tensor_t *to)
     return (ti->c <= 16 || ti->c == PWS_MID_A || ti->c == PWS_MID_B) && (uint32_t)to->w * ti->c <= SCR_HW;
 }
 
+NN_AI void pwc_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out, const int NW, const int fast, const int full)
+{
+    const int cin = 4 * NW, cout = to->c, w = to->w;
+    const int32_t ozp = to->zp;
+    const int lo = L->act_min, hi = L->act_max;
+    const uint32_t off = ((uint32_t)(uint16_t)(-ti->zp)) * 0x00010001u;
+    const int CHP = (SCR_HW / cin) & ~3;
+    uint32_t *xs = (uint32_t *)scr;
+    uint32_t wx[2 * 12];
+    for (int x0 = 0; x0 < w; x0 += CHP) {
+        const int cw = w - x0 < CHP ? w - x0 : CHP;
+        for (int x = 0; x < cw; x++) {
+            const int8_t *p = in + (x0 + x) * cin;
+            uint32_t *q = xs + x * 2 * NW;
+            for (int i = 0; i < NW; i++) {
+                uint32_t v = d_rd32(p + 4 * i);
+                uint32_t t;
+                t = d_sxtab16(off, v); q[2 * i] = d_sadd16(t, t);
+                t = d_sxtab16_ror8(off, v); q[2 * i + 1] = d_sadd16(t, t);
+            }
+        }
+        for (int co = 0; co < cout; co++) {
+            const int8_t *wr = L->w + co * cin;
+            for (int i = 0; i < NW; i++) {
+                uint32_t v = d_rd32(wr + 4 * i);
+                wx[2 * i] = d_sxtb16(v);
+                wx[2 * i + 1] = d_sxtb16_ror8(v);
+            }
+            const int32_t b = 2 * L->b[co], m = L->mult[co];
+            const int sh = L->shift[co];
+            const uint32_t *xp = xs;
+            int8_t *po = out + x0 * cout + co;
+            int x = 0;
+            for (; x + 3 < cw; x += 4) {
+                int32_t a0 = b, a1 = b, a2 = b, a3 = b;
+                const uint32_t *x1 = xp + 2 * NW, *x2 = x1 + 2 * NW, *x3 = x2 + 2 * NW;
+                for (int i = 0; i < 2 * NW; i++) {
+                    const uint32_t W = wx[i];
+                    a0 = d_smlad(xp[i], W, a0);
+                    a1 = d_smlad(x1[i], W, a1);
+                    a2 = d_smlad(x2[i], W, a2);
+                    a3 = d_smlad(x3[i], W, a3);
+                }
+                xp += 8 * NW;
+                po[0] = req2d(a0, m, sh, ozp, lo, hi, fast, full);
+                po[cout] = req2d(a1, m, sh, ozp, lo, hi, fast, full);
+                po[2 * cout] = req2d(a2, m, sh, ozp, lo, hi, fast, full);
+                po[3 * cout] = req2d(a3, m, sh, ozp, lo, hi, fast, full);
+                po += 4 * cout;
+            }
+            for (; x < cw; x++) {
+                int32_t a0 = b;
+                for (int i = 0; i < 2 * NW; i++) a0 = d_smlad(xp[i], wx[i], a0);
+                xp += 2 * NW;
+                *po = req2d(a0, m, sh, ozp, lo, hi, fast, full);
+                po += cout;
+            }
+        }
+    }
+}
+
+static int pwc_ok(const nn_tensor_t *ti)
+{
+#ifdef PWC_OFF
+    (void)ti;
+    return 0;
+#else
+    const int c = ti->c;
+    return c == 48;
+#endif
+}
+
+__attribute__((noinline)) static void pwc_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out)
+{
+    const int full = L->act_min == -128 && L->act_max == 127;
+    const int NW = ti->c >> 2;
+#define PWC_CASE(n)                                                   \
+    case n:                                                           \
+        if (L_FAST(L) && full) pwc_body(L, ti, to, in, out, n, 1, 1); \
+        else if (L_FAST(L)) pwc_body(L, ti, to, in, out, n, 1, 0);    \
+        else if (full) pwc_body(L, ti, to, in, out, n, 0, 1);         \
+        else pwc_body(L, ti, to, in, out, n, 0, 0);                   \
+        break;
+    switch (NW) {
+        PWC_CASE(12)
+    }
+#undef PWC_CASE
+}
+
 void k_pw_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out)
 {
     const int full = L->act_min == -128 && L->act_max == 127;
     if (k_pws_ok(ti, to)) {
         pws_row(L, ti, to, in, out);
+        return;
+    }
+    if (pwc_ok(ti)) {
+        pwc_row(L, ti, to, in, out);
         return;
     }
     if (L_FAST(L)) {
@@ -492,6 +585,37 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
             const int8_t *pr = r + c;
             const int C2 = 2 * C;
             int k = 0;
+#if defined(__ARM_FEATURE_DSP) && !defined(DW_NO_ASM_BUILD)
+            if (npair > 0) {
+                uint32_t *q0 = B0 + 3, *q1 = B1 + 3, *q2 = B2 + 3, *q3 = B3 + 3;
+                int n = npair;
+                uint32_t t0, t1, t2, t3, t4;
+                __asm volatile(
+                    "1:\n\t"
+                    "ldr %[t0], [%[pr]]\n\t"
+                    "ldr %[t1], [%[pr], %[C]]\n\t"
+                    "add %[pr], %[pr], %[C], lsl #1\n\t"
+                    "sxtab16 %[t2], %[off], %[t0]\n\t"
+                    "sxtab16 %[t3], %[off], %[t1]\n\t"
+                    "pkhbt %[t4], %[t2], %[t3], lsl #16\n\t"
+                    "str %[t4], [%[q0]], #12\n\t"
+                    "pkhtb %[t4], %[t3], %[t2], asr #16\n\t"
+                    "str %[t4], [%[q2]], #12\n\t"
+                    "sxtab16 %[t2], %[off], %[t0], ror #8\n\t"
+                    "sxtab16 %[t3], %[off], %[t1], ror #8\n\t"
+                    "pkhbt %[t4], %[t2], %[t3], lsl #16\n\t"
+                    "str %[t4], [%[q1]], #12\n\t"
+                    "pkhtb %[t4], %[t3], %[t2], asr #16\n\t"
+                    "str %[t4], [%[q3]], #12\n\t"
+                    "subs %[n], %[n], #1\n\t"
+                    "bne 1b\n\t"
+                    : [pr] "+r"(pr), [q0] "+r"(q0), [q1] "+r"(q1), [q2] "+r"(q2), [q3] "+r"(q3), [n] "+r"(n),
+                      [t0] "=&r"(t0), [t1] "=&r"(t1), [t2] "=&r"(t2), [t3] "=&r"(t3), [t4] "=&r"(t4)
+                    : [C] "r"(C), [off] "r"(off)
+                    : "cc", "memory");
+                k = npair;
+            }
+#endif
             for (; k < npair; k++) {
                 uint32_t v0 = d_rd32(pr), v1 = d_rd32(pr + C);
                 pr += C2;
@@ -865,6 +989,11 @@ NN_AI int32_t srdhm_b(int32_t a, int32_t b)
     return d_smmulr(a * 2, b);
 }
 
+#ifndef ADD_NO_CACHE
+static int32_t add_cache[512];
+static int add_cache_layer = -1;
+#endif
+
 void k_add_row(const nn_layer_t *L, const nn_tensor_t *t1, const nn_tensor_t *t2, const nn_tensor_t *to, const int8_t *a, const int8_t *b, int8_t *out)
 {
     const uint32_t n = to->row_bytes;
@@ -875,13 +1004,48 @@ void k_add_row(const nn_layer_t *L, const nn_tensor_t *t1, const nn_tensor_t *t2
     const int lo = L->act_min, hi = L->act_max;
     const int bounded = ls <= 21;
     if (bounded && n >= 128) {
+#ifndef ADD_NO_CACHE
+        int32_t *l1 = add_cache, *l2 = l1 + 256;
+        const int li = (int)(L - nn_layers);
+        if (add_cache_layer != li) {
+            for (int v = -128; v < 128; v++) {
+                l1[(uint8_t)v] = rdpot(srdhm_b((v - z1) * (1 << ls), m1), e1);
+                l2[(uint8_t)v] = rdpot(srdhm_b((v - z2) * (1 << ls), m2), e2);
+            }
+            add_cache_layer = li;
+        }
+#else
         int32_t *l1 = (int32_t *)scr, *l2 = l1 + 256;
         for (int v = -128; v < 128; v++) {
             l1[(uint8_t)v] = rdpot(srdhm_b((v - z1) * (1 << ls), m1), e1);
             l2[(uint8_t)v] = rdpot(srdhm_b((v - z2) * (1 << ls), m2), e2);
         }
+#endif
         const int sg = sub ? -1 : 1;
         uint32_t i = 0;
+#ifndef ADD_NO_FASTRQ
+        if (eo >= 1 && eo <= 22 && lo == -128 && hi == 127) {
+            const int32_t K = (int32_t)(1u << (eo - 1)) + (int32_t)((uint32_t)ozp << eo);
+#define ADD_LOOP(OPR)                                                                    \
+    for (; i + 3 < n; i += 4) {                                                          \
+        uint32_t va = d_rd32(a + i), vb = d_rd32(b + i);                                 \
+        uint32_t o = 0;                                                                  \
+        for (int k = 0; k < 4; k++) {                                                    \
+            int32_t r = l1[(va >> (8 * k)) & 0xFF] OPR l2[(vb >> (8 * k)) & 0xFF];       \
+            int32_t x = d_smmulr(r * 2, mo);                                             \
+            int32_t v = (x + K - (int32_t)((uint32_t)x >> 31)) >> eo;                    \
+            o |= (uint32_t)(uint8_t)d_ssat8(v) << (8 * k);                               \
+        }                                                                                \
+        memcpy(out + i, &o, 4);                                                          \
+    }
+            if (sub) {
+                ADD_LOOP(-)
+            } else {
+                ADD_LOOP(+)
+            }
+#undef ADD_LOOP
+        }
+#endif
         for (; i + 3 < n; i += 4) {
             uint32_t va = d_rd32(a + i), vb = d_rd32(b + i);
             uint32_t o = 0;
