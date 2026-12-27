@@ -318,3 +318,38 @@ following an offline tiling plan.
   102,756 -> 129,948 B (one copy per channel count and mode), RAM unchanged.
 - Result (-O3, on the board): 2,907.61 ms per inference (v7: 3,015.22 ms),
   same output (q = -42, p = 0.336).
+
+### v9 - constant-shift requantization in the hot loops
+- Mistake: every output value went through the general fast requantization,
+  where the right shift is a variable. On the M4 that costs a separate
+  rounding add, a variable shift and a saturate per output.
+- Learned: each output channel's shift never changes (1 to 22 on this model).
+  If the per-channel loop is compiled once per shift value, the shift is a
+  constant: the rounding constant and the zero point fold into one add, and
+  the shift merges into the saturate instruction (`SSAT #8, Rn, ASR #n`).
+  Same arithmetic, bit-exact.
+- Changes (src/kernels.c only):
+  - New `rq_cs`: requantize with a compile-time shift (SMMULR, one add,
+    SSAT with ASR).
+  - Small pointwise with 8 inputs (#06, #09, #13): the per-channel loop is
+    split out (`pws_co`) and called through a 22-way switch on the shift
+    (`PWS_NO_CRS` turns it off, `PWS_CRS_MAX` sets the range).
+  - Depthwise stride 1 and 2 (all depthwise layers): same, per channel
+    (`dwp_ch`, `DW_NO_CRS`).
+  - First conv #03: the fast channels of the per-channel mode use a
+    constant-shift 3x3 kernel (`cc_ch353`, `CC_NO_CRS`).
+  - Tried and dropped (slower on the board): the same for small pointwise
+    with 12 to 32 inputs.
+- Check: host build on the real model and ssss.bin: all 55 tensors identical
+  to v8 and equal to TFLite BUILTIN_REF, output -108. Cortex-M4 build under
+  QEMU (runs the SSAT asm): same tensors. Test copy of the model with changed
+  #03 biases: identical to v8, on host and under QEMU. `rq_cs` against the
+  existing fast and general requantization for 3,000,000 random cases (all
+  22 shifts, random multipliers and zero points), under QEMU: 0 mismatches.
+  3,570 random depthwise and small pointwise rows vs the build with the
+  constant-shift paths turned off, under QEMU: 0 mismatches.
+- ARM build (-O3): 0 warnings (also with `NN_PROFILE`). kernels.c text
+  129,948 -> 204,128 B (22 copies of each hot loop; still fits the 512 KB
+  flash), RAM unchanged, largest stack frame 248 B.
+- Result (-O3, on the board): 2,888.97 ms per inference (v8: 2,907.61 ms),
+  same output (q = -42, p = 0.336).
