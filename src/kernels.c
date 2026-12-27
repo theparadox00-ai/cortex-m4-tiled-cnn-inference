@@ -13,6 +13,9 @@ extern const int8_t *nn_chc_tab[];
 
 #define PW_MAX_CIN 256
 #define SCR_HW 4352
+#ifndef PWS_CRS_MAX
+#define PWS_CRS_MAX 22
+#endif
 #ifndef PWS_QUAD_NW
 #define PWS_QUAD_NW 8
 #endif
@@ -224,6 +227,79 @@ int k_pw_ok(const nn_tensor_t *ti, const nn_tensor_t *to)
     return (ti->c & 3) == 0 && (to->c & 1) == 0 && ti->c <= PW_MAX_CIN;
 }
 
+NN_AI int8_t rq_cs(int32_t acc2, int32_t m, int32_t K, const int RS)
+{
+    int32_t x = d_smmulr(acc2, m);
+    int32_t t = x + K - (int32_t)((uint32_t)x >> 31);
+#if defined(__ARM_FEATURE_DSP)
+    int32_t r;
+    __asm("ssat %0, #8, %1, asr %2" : "=r"(r) : "r"(t), "n"(RS));
+    return (int8_t)r;
+#else
+    return (int8_t)d_ssat8(t >> RS);
+#endif
+}
+
+NN_AI void pws_co(const uint32_t *xs, int8_t *out, int co, int w, int cout, const uint32_t *we, const uint32_t *wo, int32_t b, int32_t m, int sh, int32_t ozp, int lo, int hi, const int NW, const int fast, const int full, const int RS)
+{
+    const int32_t K = RS ? (int32_t)(1u << (RS > 0 ? RS - 1 : 0)) + (int32_t)((uint32_t)ozp << RS) : 0;
+#define RQ(v) (RS ? rq_cs((v), m, K, RS) : req2d((v), m, sh, ozp, lo, hi, fast, full))
+    const uint32_t *xp = xs;
+    int8_t *po = out + co;
+    int x = 0;
+#ifndef PWS_NO_QUAD
+    if (NW >= 3 && NW <= PWS_QUAD_NW) {
+        for (; x + 3 < w; x += 4) {
+            int32_t a = b, c = b, d = b, e = b;
+            for (int i = 0; i < NW; i++) {
+                uint32_t we_ = we[i], wo_ = wo[i];
+                a = d_smlad(xp[2 * i], we_, a);
+                c = d_smlad(xp[2 * NW + 2 * i], we_, c);
+                d = d_smlad(xp[4 * NW + 2 * i], we_, d);
+                e = d_smlad(xp[6 * NW + 2 * i], we_, e);
+                a = d_smlad(xp[2 * i + 1], wo_, a);
+                c = d_smlad(xp[2 * NW + 2 * i + 1], wo_, c);
+                d = d_smlad(xp[4 * NW + 2 * i + 1], wo_, d);
+                e = d_smlad(xp[6 * NW + 2 * i + 1], wo_, e);
+            }
+            xp += 8 * NW;
+            po[0] = RQ(a);
+            po[cout] = RQ(c);
+            po[2 * cout] = RQ(d);
+            po[3 * cout] = RQ(e);
+            po += 4 * cout;
+        }
+    }
+#endif
+#ifndef PWS_NO_PAIR
+    for (; x + 1 < w; x += 2) {
+        int32_t a = b, c = b;
+        for (int i = 0; i < NW; i++) {
+            uint32_t e = we[i], o = wo[i];
+            a = d_smlad(xp[2 * i], e, a);
+            c = d_smlad(xp[2 * NW + 2 * i], e, c);
+            a = d_smlad(xp[2 * i + 1], o, a);
+            c = d_smlad(xp[2 * NW + 2 * i + 1], o, c);
+        }
+        xp += 4 * NW;
+        po[0] = RQ(a);
+        po[cout] = RQ(c);
+        po += 2 * cout;
+    }
+#endif
+    for (; x < w; x++) {
+        int32_t a = b;
+        for (int i = 0; i < NW; i++) {
+            a = d_smlad(xp[2 * i], we[i], a);
+            a = d_smlad(xp[2 * i + 1], wo[i], a);
+        }
+        xp += 2 * NW;
+        *po = RQ(a);
+        po += cout;
+    }
+#undef RQ
+}
+
 NN_AI void pws_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out, const int NW, const int fast, const int full)
 {
     const int cin = 4 * NW, cout = to->c, w = to->w;
@@ -251,59 +327,18 @@ NN_AI void pws_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
         }
         const int32_t b = 2 * L->b[co], m = L->mult[co];
         const int sh = L->shift[co];
-        const uint32_t *xp = xs;
-        int8_t *po = out + co;
-        int x = 0;
-#ifndef PWS_NO_QUAD
-        if (NW >= 3 && NW <= PWS_QUAD_NW) {
-            for (; x + 3 < w; x += 4) {
-                int32_t a = b, c = b, d = b, e = b;
-                for (int i = 0; i < NW; i++) {
-                    uint32_t we_ = we[i], wo_ = wo[i];
-                    a = d_smlad(xp[2 * i], we_, a);
-                    c = d_smlad(xp[2 * NW + 2 * i], we_, c);
-                    d = d_smlad(xp[4 * NW + 2 * i], we_, d);
-                    e = d_smlad(xp[6 * NW + 2 * i], we_, e);
-                    a = d_smlad(xp[2 * i + 1], wo_, a);
-                    c = d_smlad(xp[2 * NW + 2 * i + 1], wo_, c);
-                    d = d_smlad(xp[4 * NW + 2 * i + 1], wo_, d);
-                    e = d_smlad(xp[6 * NW + 2 * i + 1], wo_, e);
-                }
-                xp += 8 * NW;
-                po[0] = req2d(a, m, sh, ozp, lo, hi, fast, full);
-                po[cout] = req2d(c, m, sh, ozp, lo, hi, fast, full);
-                po[2 * cout] = req2d(d, m, sh, ozp, lo, hi, fast, full);
-                po[3 * cout] = req2d(e, m, sh, ozp, lo, hi, fast, full);
-                po += 4 * cout;
+#ifndef PWS_NO_CRS
+        if (NW <= 2 && fast == 1 && full && sh <= -1 && sh >= -PWS_CRS_MAX) {
+            switch (-sh) {
+#define CRS(k) case k: pws_co(xs, out, co, w, cout, we, wo, b, m, sh, ozp, lo, hi, NW, fast, full, k); break;
+                CRS(1) CRS(2) CRS(3) CRS(4) CRS(5) CRS(6) CRS(7) CRS(8) CRS(9) CRS(10) CRS(11)
+                CRS(12) CRS(13) CRS(14) CRS(15) CRS(16) CRS(17) CRS(18) CRS(19) CRS(20) CRS(21) CRS(22)
+#undef CRS
             }
+            continue;
         }
 #endif
-#ifndef PWS_NO_PAIR
-        for (; x + 1 < w; x += 2) {
-            int32_t a = b, c = b;
-            for (int i = 0; i < NW; i++) {
-                uint32_t e = we[i], o = wo[i];
-                a = d_smlad(xp[2 * i], e, a);
-                c = d_smlad(xp[2 * NW + 2 * i], e, c);
-                a = d_smlad(xp[2 * i + 1], o, a);
-                c = d_smlad(xp[2 * NW + 2 * i + 1], o, c);
-            }
-            xp += 4 * NW;
-            po[0] = req2d(a, m, sh, ozp, lo, hi, fast, full);
-            po[cout] = req2d(c, m, sh, ozp, lo, hi, fast, full);
-            po += 2 * cout;
-        }
-#endif
-        for (; x < w; x++) {
-            int32_t a = b;
-            for (int i = 0; i < NW; i++) {
-                a = d_smlad(xp[2 * i], we[i], a);
-                a = d_smlad(xp[2 * i + 1], wo[i], a);
-            }
-            xp += 2 * NW;
-            *po = req2d(a, m, sh, ozp, lo, hi, fast, full);
-            po += cout;
-        }
+        pws_co(xs, out, co, w, cout, we, wo, b, m, sh, ozp, lo, hi, NW, fast, full, 0);
     }
 }
 
@@ -674,6 +709,66 @@ __attribute__((noinline)) static void dw_const_ch(const nn_layer_t *L, const nn_
 
 NN_AI uint32_t pk16(int32_t lo, int32_t hi) { return ((uint32_t)lo & 0xFFFFu) | ((uint32_t)hi << 16); }
 
+NN_AI void dwp_ch(const uint32_t *P, int8_t *po, int C, int ow, uint32_t W01a, uint32_t W12a, uint32_t W01b, uint32_t W12b, uint32_t W01c, uint32_t W12c, int32_t b, int32_t m, int sh, int32_t ozp, int lo, int hi, const int S, const int fast, const int full, const int RS)
+{
+    const int32_t K = RS ? (int32_t)(1u << (RS > 0 ? RS - 1 : 0)) + (int32_t)((uint32_t)ozp << RS) : 0;
+#define RQ(v) (RS ? rq_cs((v), m, K, RS) : req2d((v), m, sh, ozp, lo, hi, fast, full))
+    if (S == 1) {
+        int k = 0;
+        for (; 2 * k + 1 < ow; k++) {
+            int32_t a0 = b, a1 = b;
+            a0 = d_smlatb(P[0], W01a, a0); a0 = d_smlad(P[3], W12a, a0);
+            a1 = d_smlad(P[3], W01a, a1); a1 = d_smlabt(P[6], W12a, a1);
+            a0 = d_smlatb(P[1], W01b, a0); a0 = d_smlad(P[4], W12b, a0);
+            a1 = d_smlad(P[4], W01b, a1); a1 = d_smlabt(P[7], W12b, a1);
+            a0 = d_smlatb(P[2], W01c, a0); a0 = d_smlad(P[5], W12c, a0);
+            a1 = d_smlad(P[5], W01c, a1); a1 = d_smlabt(P[8], W12c, a1);
+            P += 3;
+            po[0] = RQ(a0);
+            po[C] = RQ(a1);
+            po += 2 * C;
+        }
+        if (2 * k < ow) {
+            int32_t a0 = b;
+            a0 = d_smlatb(P[0], W01a, a0); a0 = d_smlad(P[3], W12a, a0);
+            a0 = d_smlatb(P[1], W01b, a0); a0 = d_smlad(P[4], W12b, a0);
+            a0 = d_smlatb(P[2], W01c, a0); a0 = d_smlad(P[5], W12c, a0);
+            po[0] = RQ(a0);
+        }
+    } else {
+        int p = 0;
+#ifndef DW_NO2S2
+        for (; p + 1 < ow; p += 2) {
+            int32_t a = b, c2 = b;
+            uint32_t q3, q6, q9;
+            q3 = P[3]; q6 = P[6]; q9 = P[9];
+            a = d_smlad(q3, W01a, a); a = d_smlabt(q6, W12a, a);
+            c2 = d_smlad(q6, W01a, c2); c2 = d_smlabt(q9, W12a, c2);
+            q3 = P[4]; q6 = P[7]; q9 = P[10];
+            a = d_smlad(q3, W01b, a); a = d_smlabt(q6, W12b, a);
+            c2 = d_smlad(q6, W01b, c2); c2 = d_smlabt(q9, W12b, c2);
+            q3 = P[5]; q6 = P[8]; q9 = P[11];
+            a = d_smlad(q3, W01c, a); a = d_smlabt(q6, W12c, a);
+            c2 = d_smlad(q6, W01c, c2); c2 = d_smlabt(q9, W12c, c2);
+            P += 6;
+            po[0] = RQ(a);
+            po[C] = RQ(c2);
+            po += 2 * C;
+        }
+#endif
+        for (; p < ow; p++) {
+            int32_t a = b;
+            a = d_smlad(P[3], W01a, a); a = d_smlabt(P[6], W12a, a);
+            a = d_smlad(P[4], W01b, a); a = d_smlabt(P[7], W12b, a);
+            a = d_smlad(P[5], W01c, a); a = d_smlabt(P[8], W12c, a);
+            P += 3;
+            *po = RQ(a);
+            po += C;
+        }
+    }
+#undef RQ
+}
+
 NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, const int S, const int fast, const int full, const int CK)
 {
     const int C = to->c, iw = ti->w, ow = to->w;
@@ -768,59 +863,18 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
             const int sh = L->shift[cc];
             const uint32_t *P = buf + j * CH;
             int8_t *po = out + cc;
-            if (S == 1) {
-                int k = 0;
-                for (; 2 * k + 1 < ow; k++) {
-                    int32_t a0 = b, a1 = b;
-                    a0 = d_smlatb(P[0], W01a, a0); a0 = d_smlad(P[3], W12a, a0);
-                    a1 = d_smlad(P[3], W01a, a1); a1 = d_smlabt(P[6], W12a, a1);
-                    a0 = d_smlatb(P[1], W01b, a0); a0 = d_smlad(P[4], W12b, a0);
-                    a1 = d_smlad(P[4], W01b, a1); a1 = d_smlabt(P[7], W12b, a1);
-                    a0 = d_smlatb(P[2], W01c, a0); a0 = d_smlad(P[5], W12c, a0);
-                    a1 = d_smlad(P[5], W01c, a1); a1 = d_smlabt(P[8], W12c, a1);
-                    P += 3;
-                    po[0] = req2d(a0, m, sh, ozp, lo, hi, fast, full);
-                    po[C] = req2d(a1, m, sh, ozp, lo, hi, fast, full);
-                    po += 2 * C;
+#ifndef DW_NO_CRS
+            if (fast == 1 && full && sh <= -1 && sh >= -22) {
+                switch (-sh) {
+#define CRS(k) case k: dwp_ch(P, po, C, ow, W01a, W12a, W01b, W12b, W01c, W12c, b, m, sh, ozp, lo, hi, S, fast, full, k); break;
+                    CRS(1) CRS(2) CRS(3) CRS(4) CRS(5) CRS(6) CRS(7) CRS(8) CRS(9) CRS(10) CRS(11)
+                    CRS(12) CRS(13) CRS(14) CRS(15) CRS(16) CRS(17) CRS(18) CRS(19) CRS(20) CRS(21) CRS(22)
+#undef CRS
                 }
-                if (2 * k < ow) {
-                    int32_t a0 = b;
-                    a0 = d_smlatb(P[0], W01a, a0); a0 = d_smlad(P[3], W12a, a0);
-                    a0 = d_smlatb(P[1], W01b, a0); a0 = d_smlad(P[4], W12b, a0);
-                    a0 = d_smlatb(P[2], W01c, a0); a0 = d_smlad(P[5], W12c, a0);
-                    po[0] = req2d(a0, m, sh, ozp, lo, hi, fast, full);
-                }
-            } else {
-                int p = 0;
-#ifndef DW_NO2S2
-                for (; p + 1 < ow; p += 2) {
-                    int32_t a = b, c2 = b;
-                    uint32_t q3, q6, q9;
-                    q3 = P[3]; q6 = P[6]; q9 = P[9];
-                    a = d_smlad(q3, W01a, a); a = d_smlabt(q6, W12a, a);
-                    c2 = d_smlad(q6, W01a, c2); c2 = d_smlabt(q9, W12a, c2);
-                    q3 = P[4]; q6 = P[7]; q9 = P[10];
-                    a = d_smlad(q3, W01b, a); a = d_smlabt(q6, W12b, a);
-                    c2 = d_smlad(q6, W01b, c2); c2 = d_smlabt(q9, W12b, c2);
-                    q3 = P[5]; q6 = P[8]; q9 = P[11];
-                    a = d_smlad(q3, W01c, a); a = d_smlabt(q6, W12c, a);
-                    c2 = d_smlad(q6, W01c, c2); c2 = d_smlabt(q9, W12c, c2);
-                    P += 6;
-                    po[0] = req2d(a, m, sh, ozp, lo, hi, fast, full);
-                    po[C] = req2d(c2, m, sh, ozp, lo, hi, fast, full);
-                    po += 2 * C;
-                }
-#endif
-                for (; p < ow; p++) {
-                    int32_t a = b;
-                    a = d_smlad(P[3], W01a, a); a = d_smlabt(P[6], W12a, a);
-                    a = d_smlad(P[4], W01b, a); a = d_smlabt(P[7], W12b, a);
-                    a = d_smlad(P[5], W01c, a); a = d_smlabt(P[8], W12c, a);
-                    P += 3;
-                    *po = req2d(a, m, sh, ozp, lo, hi, fast, full);
-                    po += C;
-                }
+                continue;
             }
+#endif
+            dwp_ch(P, po, C, ow, W01a, W12a, W01b, W12b, W01c, W12c, b, m, sh, ozp, lo, hi, S, fast, full, 0);
         }
     }
 }
@@ -881,6 +935,44 @@ void k_dw_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to,
     }
 }
 
+NN_AI void cc_ch353(const uint32_t *const *R, int stepw, const uint32_t *wc, int8_t *po, int ow, int cout, int32_t b, int32_t m, int32_t ozp, const int RS)
+{
+    const int32_t K = (int32_t)(1u << (RS - 1)) + (int32_t)((uint32_t)ozp << RS);
+    int ox = 0;
+    for (; ox + 3 < ow; ox += 4) {
+        int32_t a0 = b, a1 = b, a2 = b, a3 = b;
+        const uint32_t *wp = wc;
+        for (int ky = 0; ky < 3; ky++) {
+            const uint32_t *x0 = R[ky] + ox * stepw;
+            const uint32_t *x1 = x0 + stepw, *x2 = x1 + stepw, *x3 = x2 + stepw;
+            for (int k = 0; k < 5; k++) {
+                uint32_t W_ = wp[k];
+                a0 = d_smlad(x0[k], W_, a0);
+                a1 = d_smlad(x1[k], W_, a1);
+                a2 = d_smlad(x2[k], W_, a2);
+                a3 = d_smlad(x3[k], W_, a3);
+            }
+            wp += 5;
+        }
+        po[0] = rq_cs(a0, m, K, RS);
+        po[cout] = rq_cs(a1, m, K, RS);
+        po[2 * cout] = rq_cs(a2, m, K, RS);
+        po[3 * cout] = rq_cs(a3, m, K, RS);
+        po += 4 * cout;
+    }
+    for (; ox < ow; ox++) {
+        int32_t a0 = b;
+        const uint32_t *wp = wc;
+        for (int ky = 0; ky < 3; ky++) {
+            const uint32_t *x = R[ky] + ox * stepw;
+            for (int i = 0; i < 5; i++) a0 = d_smlad(x[i], wp[i], a0);
+            wp += 5;
+        }
+        *po = rq_cs(a0, m, K, RS);
+        po += cout;
+    }
+}
+
 NN_AI void cc_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out, const int KH_, const int NWK_, const int SW_, const int fast, const int full)
 {
     const int cin = ti->c, iw = ti->w, kw = L->k_w, sw = L->s_w, pl = L->pad_l;
@@ -931,6 +1023,17 @@ NN_AI void cc_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t
             for (int x = 0; x < ow; x++) po[x * cout] = cv;
             continue;
         }
+#ifndef CC_NO_CRS
+        if ((fast == 1 || (fast == 3 && chm[co] == 1)) && KH_ == 3 && NWK_ == 5 && SW_ == 3 && full && sh <= -1 && sh >= -22) {
+            switch (-sh) {
+#define CRS(k) case k: cc_ch353(R, stepw, wc, po, ow, cout, b, m, ozp, k); break;
+                CRS(1) CRS(2) CRS(3) CRS(4) CRS(5) CRS(6) CRS(7) CRS(8) CRS(9) CRS(10) CRS(11)
+                CRS(12) CRS(13) CRS(14) CRS(15) CRS(16) CRS(17) CRS(18) CRS(19) CRS(20) CRS(21) CRS(22)
+#undef CRS
+            }
+            continue;
+        }
+#endif
         if (fast == 3 && chm[co] == 0) {
             for (; ox < ow; ox++) {
                 int32_t a0 = 0;
