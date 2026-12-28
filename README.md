@@ -353,3 +353,37 @@ following an offline tiling plan.
   flash), RAM unchanged, largest stack frame 248 B.
 - Result (-O3, on the board): 2,888.97 ms per inference (v8: 2,907.61 ms),
   same output (q = -42, p = 0.336).
+
+### v10 - on-board auto-tune: each layer keeps whichever loop is faster
+- Mistake: v9's constant-shift loops were turned on for every layer they fit,
+  because fewer instructions looked like a sure win. On the board the gain was
+  only 0.6%: group 1 got faster but groups 2 and 6 got slower. The extra code
+  (22 copies of each loop) costs flash wait states and prefetch misses, and
+  that depends on the layer.
+- Learned: only the real chip can say which layers gain. Measure each layer
+  both ways on the board and pick per layer.
+- Changes:
+  - src/engine.c: new `nn_autotune()`. It runs 2 calibration inferences on
+    the first sample, one with the plain loops and one with the
+    constant-shift loops, and times every layer with the cycle counter. Each
+    layer then keeps the faster variant (`nn_var[]`). Per-layer timing is only
+    on during these 2 runs.
+  - src/kernels.c: the constant-shift paths for small pointwise, depthwise and
+    #03 are used only when the layer's `nn_var` says so.
+  - src/main.c: before sample 0, runs the auto-tune (not counted in the
+    latency) and prints the layers where the two variants differ by more
+    than 0.1 ms, which variant was picked, and the total saved.
+  - inc/engine.h: `nn_autotune`, `nn_layer_var`, `nn_layer_tune_cycles`.
+- Both variants compute exactly the same values, so the pick only changes
+  speed, never the output.
+- Check: host build on the real model and ssss.bin: all 55 tensors identical
+  to v9 and equal to TFLite BUILTIN_REF, output -108, with all layers plain,
+  all layers constant-shift, and a mixed pick from the auto-tune (driven by a
+  fake random clock). Same three runs under QEMU (runs the SSAT asm), and the
+  same for the test copy of the model with changed #03 biases: all identical.
+- ARM build (-O3): 0 warnings (also with `NN_PROFILE`). Code +536 B, RAM
+  +492 B (per-layer tables).
+- Result (-O3, on the board): 2,879.41 ms per inference (v9: 2,888.97 ms),
+  same output (q = -42, p = 0.336). The auto-tune kept the constant-shift
+  loops for #03 and all depthwise layers, and the plain loops for #06, #09
+  and #13.
