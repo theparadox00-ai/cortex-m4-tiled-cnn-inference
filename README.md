@@ -387,3 +387,53 @@ following an offline tiling plan.
   same output (q = -42, p = 0.336). The auto-tune kept the constant-shift
   loops for #03 and all depthwise layers, and the plain loops for #06, #09
   and #13.
+
+### v11 - final: auto-tune over 4 kernel variants per layer, safer SD start-up
+- Mistake: v10 only chose between 2 versions of the same kernel. For the
+  pointwise layers there are other kernels that also compute the same
+  values (4 px x 2 ch, 2 px x 2 ch) and might be faster on the real chip for
+  some shapes, but the fixed rules never tried them.
+- Learned: give the auto-tune every bit-exact option and let the board pick.
+- Changes:
+  - src/kernels.c: every layer has a variant number 0 to 3.
+    - Pointwise: 0 = small kernel plain, 1 = small kernel with constant
+      shift (8 inputs), 2 = 4 px x 2 ch kernel (now also for 8/16/24/32
+      inputs), 3 = 2 px x 2 ch kernel.
+    - Depthwise and first conv: 0 = plain, 1 to 3 = constant shift.
+    - New `k_pw_variant()` says which pointwise kernel a layer really uses.
+  - src/engine.c: `nn_autotune()` now does 4 calibration runs (one per
+    variant, not in the latency) and each layer keeps its fastest one.
+    `nn_variant_name()` names the pick. `NN_FORCE_VAR` forces one variant on
+    all layers, for tests.
+  - src/main.c: prints each layer whose pick saves more than 0.1 ms over the
+    default, with the kernel picked, and prints "SD init ... ok/FAIL".
+  - src/sd.c: the first v11 boot stopped after the kernel table, because the
+    board had been reset in the middle of an SD transfer and the card was
+    still in it. `sd_init` now first ends any open transfer (stop token 0xFD
+    and CMD12), and the ACMD41 wait is bounded to about 2 s instead of over a
+    minute.
+  - Boot takes about 12 s longer (4 calibration inferences).
+- Check: host build on the real model and ssss.bin: all 55 tensors identical
+  to v10 and equal to TFLite BUILTIN_REF, output -108. Each of the 4
+  variants forced on all layers, on host and under QEMU: identical. A mixed
+  pick from the auto-tune (fake random clock) under QEMU: identical. Same
+  for the test copy of the model with changed #03 biases.
+- ARM build (-O3): 0 warnings (also with `NN_PROFILE`). kernels.c text
+  204,220 -> 255,392 B, RAM +216 B, largest stack frame 392 B (`pwd_row`).
+- Result (-O3, on the board): 2,851.81 ms per inference (v10: 2,879.41 ms),
+  same output (q = -42, p = 0.336). The auto-tune saved 101.76 ms against
+  all layers on the default kernel.
+
+### Summary v1 -> v11 (board results, same output every version)
+| version | change | ms |
+|---|---|---|
+| v2 | first conv row buffer | 3,651.77 |
+| v3 | requant for any shift | 3,646 |
+| v4 | #03 per-channel modes | 3,278.86 |
+| v5 | depthwise s2 pairs, pointwise quads | 3,183.59 |
+| v6 | skip constant channels in #04 | 3,154.84 |
+| v7 | ADD cache, asm depthwise build, 48-ch pointwise | 3,015.22 |
+| v8 | 4 px x 2 ch pointwise | 2,907.61 |
+| v9 | constant-shift requant | 2,888.97 |
+| v10 | on-board auto-tune (2 variants) | 2,879.41 |
+| v11 | on-board auto-tune (4 variants) | 2,851.81 |

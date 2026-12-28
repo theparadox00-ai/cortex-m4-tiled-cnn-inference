@@ -5,6 +5,7 @@
 
 void k_conv_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *const *rows, int8_t *out);
 int k_pw_ok(const nn_tensor_t *ti, const nn_tensor_t *to);
+int k_pw_variant(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to);
 int k_pws_ok(const nn_tensor_t *ti, const nn_tensor_t *to);
 void k_pw_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out);
 int k_cc_ok(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to);

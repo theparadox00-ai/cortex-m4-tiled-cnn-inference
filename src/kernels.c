@@ -330,7 +330,7 @@ NN_AI void pws_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
         const int32_t b = 2 * L->b[co], m = L->mult[co];
         const int sh = L->shift[co];
 #ifndef PWS_NO_CRS
-        if (NW <= 2 && fast == 1 && full && sh <= -1 && sh >= -PWS_CRS_MAX && L_VAR(L)) {
+        if (NW <= 2 && fast == 1 && full && sh <= -1 && sh >= -PWS_CRS_MAX && L_VAR(L) == 1) {
             switch (-sh) {
 #define CRS(k) case k: pws_co(xs, out, co, w, cout, we, wo, b, m, sh, ozp, lo, hi, NW, fast, full, k); break;
                 CRS(1) CRS(2) CRS(3) CRS(4) CRS(5) CRS(6) CRS(7) CRS(8) CRS(9) CRS(10) CRS(11)
@@ -534,6 +534,10 @@ __attribute__((noinline)) static void pwd_row(const nn_layer_t *L, const nn_tens
         else pwd_body(L, ti, to, in, out, n, 0, 0);                   \
         break;
     switch (NW) {
+        PWD_CASE(2)
+        PWD_CASE(4)
+        PWD_CASE(6)
+        PWD_CASE(8)
         PWD_CASE(12)
         PWD_CASE(24)
         PWD_CASE(36)
@@ -570,9 +574,41 @@ __attribute__((noinline)) static void pwc_row(const nn_layer_t *L, const nn_tens
 #undef PWC_CASE
 }
 
+static int pwd_any_ok(const nn_tensor_t *ti, const nn_tensor_t *to)
+{
+    const int c = ti->c;
+    return (to->c & 1) == 0 && (c == 8 || c == 16 || c == 24 || c == 32 || c == 48 || c == 96 || c == 144 || c == 192);
+}
+
+int k_pw_variant(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to)
+{
+    const int v = L_VAR(L);
+    if (v == 2 && pwd_any_ok(ti, to)) return 2;
+    if (v == 3) return 3;
+    if (k_pws_ok(ti, to)) return v == 1 && (ti->c >> 2) <= 2 ? 1 : 0;
+    if (pwd_ok(ti, to)) return 2;
+    if (pwc_ok(ti)) return 4;
+    return 3;
+}
+
 void k_pw_row(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t *to, const int8_t *in, int8_t *out)
 {
     const int full = L->act_min == -128 && L->act_max == 127;
+    const int v = L_VAR(L);
+    if (v == 2 && pwd_any_ok(ti, to)) {
+        pwd_row(L, ti, to, in, out);
+        return;
+    }
+    if (v == 3) {
+        if (L_FAST(L)) {
+            if (full) pw_body(L, ti, to, in, out, 1, 1);
+            else pw_body(L, ti, to, in, out, 1, 0);
+        } else {
+            if (full) pw_body(L, ti, to, in, out, 0, 1);
+            else pw_body(L, ti, to, in, out, 0, 0);
+        }
+        return;
+    }
     if (k_pws_ok(ti, to)) {
         pws_row(L, ti, to, in, out);
         return;
