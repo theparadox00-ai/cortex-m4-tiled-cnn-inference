@@ -9,6 +9,8 @@ extern const int16_t *nn_w16_tab[];
 #define L_FAST3(L) (nn_fast_tab[(L) - nn_layers] == 3)
 extern const uint8_t *nn_chm_tab[];
 extern const int8_t *nn_chc_tab[];
+extern uint8_t nn_var[];
+#define L_VAR(L) (nn_var[(L) - nn_layers])
 #define L_W16(L) (nn_w16_tab[(L) - nn_layers])
 
 #define PW_MAX_CIN 256
@@ -328,7 +330,7 @@ NN_AI void pws_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
         const int32_t b = 2 * L->b[co], m = L->mult[co];
         const int sh = L->shift[co];
 #ifndef PWS_NO_CRS
-        if (NW <= 2 && fast == 1 && full && sh <= -1 && sh >= -PWS_CRS_MAX) {
+        if (NW <= 2 && fast == 1 && full && sh <= -1 && sh >= -PWS_CRS_MAX && L_VAR(L)) {
             switch (-sh) {
 #define CRS(k) case k: pws_co(xs, out, co, w, cout, we, wo, b, m, sh, ozp, lo, hi, NW, fast, full, k); break;
                 CRS(1) CRS(2) CRS(3) CRS(4) CRS(5) CRS(6) CRS(7) CRS(8) CRS(9) CRS(10) CRS(11)
@@ -864,7 +866,7 @@ NN_AI void dwp_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_
             const uint32_t *P = buf + j * CH;
             int8_t *po = out + cc;
 #ifndef DW_NO_CRS
-            if (fast == 1 && full && sh <= -1 && sh >= -22) {
+            if (fast == 1 && full && sh <= -1 && sh >= -22 && L_VAR(L)) {
                 switch (-sh) {
 #define CRS(k) case k: dwp_ch(P, po, C, ow, W01a, W12a, W01b, W12b, W01c, W12c, b, m, sh, ozp, lo, hi, S, fast, full, k); break;
                     CRS(1) CRS(2) CRS(3) CRS(4) CRS(5) CRS(6) CRS(7) CRS(8) CRS(9) CRS(10) CRS(11)
@@ -1024,7 +1026,7 @@ NN_AI void cc_body(const nn_layer_t *L, const nn_tensor_t *ti, const nn_tensor_t
             continue;
         }
 #ifndef CC_NO_CRS
-        if ((fast == 1 || (fast == 3 && chm[co] == 1)) && KH_ == 3 && NWK_ == 5 && SW_ == 3 && full && sh <= -1 && sh >= -22) {
+        if ((fast == 1 || (fast == 3 && chm[co] == 1)) && KH_ == 3 && NWK_ == 5 && SW_ == 3 && full && sh <= -1 && sh >= -22 && L_VAR(L)) {
             switch (-sh) {
 #define CRS(k) case k: cc_ch353(R, stepw, wc, po, ow, cout, b, m, ozp, k); break;
                 CRS(1) CRS(2) CRS(3) CRS(4) CRS(5) CRS(6) CRS(7) CRS(8) CRS(9) CRS(10) CRS(11)

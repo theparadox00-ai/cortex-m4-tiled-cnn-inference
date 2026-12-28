@@ -16,6 +16,9 @@ static rt_t rt[NN_N_TENSORS];
 static uint16_t nxt[NN_N_LAYERS];
 static uint32_t gcyc[NN_N_GROUPS];
 static uint32_t gwait[NN_N_GROUPS];
+uint8_t nn_var[NN_N_LAYERS];
+static uint32_t lc[NN_N_LAYERS];
+static uint8_t tuning;
 #ifdef NN_PROFILE
 uint32_t nn_prof[NN_N_LAYERS];
 #endif
@@ -41,6 +44,7 @@ const int8_t *nn_chc_tab[NN_N_LAYERS];
 static void fast_init(void)
 {
     int used = 0;
+    for (int l = 0; l < NN_N_LAYERS; l++) nn_var[l] = 1;
     chm_used = 0;
     for (int l = 0; l < NN_N_LAYERS; l++) {
         const nn_layer_t *L = &nn_layers[l];
@@ -220,9 +224,7 @@ static void run_row(int l, int r)
 
 static void run_whole(int l)
 {
-#ifdef NN_PROFILE
     uint32_t pw0_ = nn_now();
-#endif
     const nn_layer_t *L = &nn_layers[l];
     const nn_tensor_t *ti = &nn_tensors[L->in[0]];
     const nn_tensor_t *to = &nn_tensors[L->out];
@@ -246,6 +248,7 @@ static void run_whole(int l)
 #ifdef NN_PROFILE
     nn_prof[l] += nn_now() - pw0_;
 #endif
+    if (tuning) lc[l] += nn_now() - pw0_;
 }
 
 static uint32_t sd_sector_of(int t, uint32_t input_sector)
@@ -329,8 +332,15 @@ static int run_group(int gi)
                 uint32_t p0_ = nn_now();
                 run_row(l, r);
                 nn_prof[l] += nn_now() - p0_;
+                if (tuning) lc[l] += nn_now() - p0_;
 #else
-                run_row(l, r);
+                if (tuning) {
+                    uint32_t p0_ = nn_now();
+                    run_row(l, r);
+                    lc[l] += nn_now() - p0_;
+                } else {
+                    run_row(l, r);
+                }
 #endif
                 int8_t *o = rowp(L->out, r);
                 nn_row_hook(L->out, r, o, to->row_bytes);
@@ -470,3 +480,47 @@ int nn_layer_chan_counts(int l, int *nfast, int *nconst, int *nslow)
     }
     return 1;
 }
+
+static uint32_t lc0[NN_N_LAYERS];
+
+int nn_autotune(uint32_t input_sector, uint32_t *saved_cycles)
+{
+    int8_t o;
+    if (!lut_ready) {
+        fast_init();
+        lut_init();
+    }
+    tuning = 1;
+    for (int l = 0; l < NN_N_LAYERS; l++) {
+        nn_var[l] = 0;
+        lc[l] = 0;
+    }
+    int r = nn_run(input_sector, &o, 1);
+    if (r != NN_OK) {
+        tuning = 0;
+        for (int l = 0; l < NN_N_LAYERS; l++) nn_var[l] = 1;
+        return r;
+    }
+    for (int l = 0; l < NN_N_LAYERS; l++) {
+        lc0[l] = lc[l];
+        lc[l] = 0;
+        nn_var[l] = 1;
+    }
+    r = nn_run(input_sector, &o, 1);
+    tuning = 0;
+    if (r != NN_OK) return r;
+    uint32_t sv = 0;
+    for (int l = 0; l < NN_N_LAYERS; l++) {
+        if (lc[l] < lc0[l]) {
+            nn_var[l] = 1;
+            sv += lc0[l] - lc[l];
+        } else {
+            nn_var[l] = 0;
+        }
+    }
+    if (saved_cycles) *saved_cycles = sv;
+    return NN_OK;
+}
+
+uint8_t nn_layer_var(int l) { return nn_var[l]; }
+uint32_t nn_layer_tune_cycles(int l, int variant) { return variant ? lc[l] : lc0[l]; }

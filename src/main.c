@@ -291,6 +291,29 @@ int main(void)
             if (sd_read(src + k, hdr, m) != SD_OK || sd_write(in_sector + k, hdr, m) != SD_OK) halt("input copy FAIL");
         }
         uint32_t copy_cyc = DWT->CYCCNT - c0;
+        if (i == 0) {
+            uint32_t sv = 0;
+            uart_puts("auto-tune: 2 calibration runs on this sample (not in latency)\n");
+            int tr = nn_autotune(in_sector, &sv);
+            if (tr == NN_OK) {
+                uart_puts("layer  plain ms   tuned ms   pick\n");
+                for (int l = 0; l < NN_N_LAYERS; l++) {
+                    uint32_t a = nn_layer_tune_cycles(l, 0), b = nn_layer_tune_cycles(l, 1);
+                    if (a == b || (a > b ? a - b : b - a) < 8400u) continue;
+                    uart_puts("  #");
+                    if (l < 10) uart_putc('0');
+                    uart_putu((uint32_t)l);
+                    pad_ms(a, 11);
+                    pad_ms(b, 11);
+                    uart_puts(nn_layer_var(l) ? "   shift-specialised\n" : "   plain\n");
+                }
+                uart_puts("auto-tune saves ");
+                uart_ms(sv);
+                uart_puts(" ms\n\n");
+            } else {
+                uart_puts("auto-tune skipped\n");
+            }
+        }
 
         int8_t out = 0;
         uint32_t t0 = DWT->CYCCNT;
