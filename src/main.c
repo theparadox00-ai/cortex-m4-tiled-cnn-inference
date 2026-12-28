@@ -265,7 +265,13 @@ int main(void)
     print_method();
     print_kernels();
 
-    if (sd_init() != SD_OK) halt("SD init FAIL");
+    uart_puts("SD init ... ");
+    if (sd_init() != SD_OK) {
+        uart_puts("FAIL\n");
+        sd_report();
+        halt("SD init FAIL: unplug the USB cable for 5 s (power-cycles the SD card) and try again");
+    }
+    uart_puts("ok\n");
     uint8_t *hdr = nn_scratch();
     if (sd_read(NN_SD_BASE_SECTOR, hdr, 1) != SD_OK || memcmp(hdr, "TLIN", 4) != 0) halt("SD header FAIL");
     uint32_t n = rd32(hdr + 4), nbytes = rd32(hdr + 8), first = rd32(hdr + 12), spb = rd32(hdr + 16);
@@ -293,10 +299,10 @@ int main(void)
         uint32_t copy_cyc = DWT->CYCCNT - c0;
         if (i == 0) {
             uint32_t sv = 0;
-            uart_puts("auto-tune: 2 calibration runs on this sample (not in latency)\n");
+            uart_puts("auto-tune: 4 calibration runs on this sample (not in latency)\n");
             int tr = nn_autotune(in_sector, &sv);
             if (tr == NN_OK) {
-                uart_puts("layer  plain ms   tuned ms   pick\n");
+                uart_puts("layer  default ms  tuned ms   pick\n");
                 for (int l = 0; l < NN_N_LAYERS; l++) {
                     uint32_t a = nn_layer_tune_cycles(l, 0), b = nn_layer_tune_cycles(l, 1);
                     if (a == b || (a > b ? a - b : b - a) < 8400u) continue;
@@ -305,7 +311,9 @@ int main(void)
                     uart_putu((uint32_t)l);
                     pad_ms(a, 11);
                     pad_ms(b, 11);
-                    uart_puts(nn_layer_var(l) ? "   shift-specialised\n" : "   plain\n");
+                    uart_puts("   ");
+                    uart_puts(nn_variant_name(l));
+                    uart_puts("\n");
                 }
                 uart_puts("auto-tune saves ");
                 uart_ms(sv);

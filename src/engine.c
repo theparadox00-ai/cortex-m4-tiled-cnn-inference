@@ -44,7 +44,11 @@ const int8_t *nn_chc_tab[NN_N_LAYERS];
 static void fast_init(void)
 {
     int used = 0;
+#ifdef NN_FORCE_VAR
+    for (int l = 0; l < NN_N_LAYERS; l++) nn_var[l] = NN_FORCE_VAR;
+#else
     for (int l = 0; l < NN_N_LAYERS; l++) nn_var[l] = 1;
+#endif
     chm_used = 0;
     for (int l = 0; l < NN_N_LAYERS; l++) {
         const nn_layer_t *L = &nn_layers[l];
@@ -482,6 +486,9 @@ int nn_layer_chan_counts(int l, int *nfast, int *nconst, int *nslow)
 }
 
 static uint32_t lc0[NN_N_LAYERS];
+static uint32_t lcb[NN_N_LAYERS];
+
+#define NN_TUNE_VARIANTS 4
 
 int nn_autotune(uint32_t input_sector, uint32_t *saved_cycles)
 {
@@ -490,37 +497,54 @@ int nn_autotune(uint32_t input_sector, uint32_t *saved_cycles)
         fast_init();
         lut_init();
     }
+    uint8_t best[NN_N_LAYERS];
     tuning = 1;
-    for (int l = 0; l < NN_N_LAYERS; l++) {
-        nn_var[l] = 0;
-        lc[l] = 0;
+    for (int v = 0; v < NN_TUNE_VARIANTS; v++) {
+        for (int l = 0; l < NN_N_LAYERS; l++) {
+            nn_var[l] = (uint8_t)v;
+            lc[l] = 0;
+        }
+        int r = nn_run(input_sector, &o, 1);
+        if (r != NN_OK) {
+            tuning = 0;
+            for (int l = 0; l < NN_N_LAYERS; l++) nn_var[l] = v ? best[l] : 0;
+            return r;
+        }
+        for (int l = 0; l < NN_N_LAYERS; l++) {
+            if (v == 0) {
+                lc0[l] = lcb[l] = lc[l];
+                best[l] = 0;
+            } else if (lc[l] < lcb[l]) {
+                lcb[l] = lc[l];
+                best[l] = (uint8_t)v;
+            }
+        }
     }
-    int r = nn_run(input_sector, &o, 1);
-    if (r != NN_OK) {
-        tuning = 0;
-        for (int l = 0; l < NN_N_LAYERS; l++) nn_var[l] = 1;
-        return r;
-    }
-    for (int l = 0; l < NN_N_LAYERS; l++) {
-        lc0[l] = lc[l];
-        lc[l] = 0;
-        nn_var[l] = 1;
-    }
-    r = nn_run(input_sector, &o, 1);
     tuning = 0;
-    if (r != NN_OK) return r;
     uint32_t sv = 0;
     for (int l = 0; l < NN_N_LAYERS; l++) {
-        if (lc[l] < lc0[l]) {
-            nn_var[l] = 1;
-            sv += lc0[l] - lc[l];
-        } else {
-            nn_var[l] = 0;
-        }
+        nn_var[l] = best[l];
+        sv += lc0[l] - lcb[l];
     }
     if (saved_cycles) *saved_cycles = sv;
     return NN_OK;
 }
 
 uint8_t nn_layer_var(int l) { return nn_var[l]; }
-uint32_t nn_layer_tune_cycles(int l, int variant) { return variant ? lc[l] : lc0[l]; }
+uint32_t nn_layer_tune_cycles(int l, int variant) { return variant ? lcb[l] : lc0[l]; }
+
+const char *nn_variant_name(int l)
+{
+    const nn_layer_t *L = &nn_layers[l];
+    const nn_tensor_t *ti = &nn_tensors[L->in[0]], *to = &nn_tensors[L->out];
+    if (L->op == OP_CONV && L->k_h == 1 && L->k_w == 1 && L->s_w == 1 && L->s_h == 1 && L->pad_l == 0 && k_pw_ok(ti, to)) {
+        switch (k_pw_variant(L, ti, to)) {
+        case 0: return "pw small";
+        case 1: return "pw small, shift-specialised";
+        case 2: return "pw 4x2";
+        case 3: return "pw 2x2";
+        default: return "pw 4x1";
+        }
+    }
+    return nn_var[l] ? "shift-specialised" : "plain";
+}

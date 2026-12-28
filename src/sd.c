@@ -123,7 +123,13 @@ int sd_init(void)
     SPI1->CR1 |= SPI_CR1_SPE;
     q.st = ST_IDLE;
 
-    for (int i = 0; i < 10; i++) spi_x(0xFF);
+    CS_LOW();
+    spi_x(0xFD);
+    for (uint32_t i = 0; i < 100000u && spi_x(0xFF) != 0xFF; i++) {}
+    sd_cmd(12, 0, 0x01);
+    for (uint32_t i = 0; i < 100000u && spi_x(0xFF) != 0xFF; i++) {}
+    CS_HIGH();
+    for (int i = 0; i < 20; i++) spi_x(0xFF);
     CS_LOW();
     uint8_t r = 0xFF;
     for (int i = 0; i < 100 && r != 0x01; i++) r = sd_cmd(0, 0, 0x95);
@@ -140,7 +146,7 @@ int sd_init(void)
     do {
         sd_cmd(55, 0, 0x01);
         r = sd_cmd(41, v2 ? 0x40000000u : 0, 0x01);
-    } while (r != 0x00 && ++n < 200000u);
+    } while (r != 0x00 && ++n < 4000u);
     if (r != 0x00) return fail();
     hc = 0;
     if (v2) {
